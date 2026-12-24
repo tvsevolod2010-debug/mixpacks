@@ -1,0 +1,464 @@
+name: MixPacks 1.5
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract15.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          path = pathlib.Path('.github/workflows/v14.yml')
+          text = path.read_text('utf-8') if path.exists() else ''
+          start = text.find('run: |\n')
+          end = text.rfind('- uses: actions/setup-java')
+          if start < 0 or end < 0 or 'MixPacks-1.4' not in text:
+              print('::error::Файл v14.yml не найден или вставлен не полностью')
+              sys.exit(1)
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare14.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract15.py
+          bash -e /tmp/prepare14.sh
+          sed -i "s/version = '1.4.0'/version = '1.5.0'/" build.gradle
+          sed -i 's/"version": "1.4.0"/"version": "1.5.0"/' src/main/resources/fabric.mod.json
+          sed -i 's/"TalismanMixin"/"TalismanMixin", "GlowMixin", "HandSizeMixin", "SkyColorMixin"/' src/main/resources/mixpacks.mixins.json
+          J=src/main/java/mixpacks
+
+          cat > "$J/mixin/GlowMixin.java" <<'EOF'
+          package mixpacks.mixin;
+
+          import mixpacks.Extras;
+          import net.minecraft.entity.Entity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** Меняет только цвет уже существующей обводки. */
+          @Mixin(Entity.class)
+          public class GlowMixin {
+              @Inject(method = "getTeamColorValue", at = @At("RETURN"), cancellable = true, require = 0)
+              private void mixpacks$glow(CallbackInfoReturnable<Integer> info) {
+                  int color = Extras.glowColor();
+                  if (color >= 0) info.setReturnValue(color);
+              }
+          }
+          EOF
+
+          cat > "$J/mixin/SkyColorMixin.java" <<'EOF'
+          package mixpacks.mixin;
+
+          import mixpacks.Extras;
+          import net.minecraft.client.world.ClientWorld;
+          import net.minecraft.util.math.Vec3d;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(ClientWorld.class)
+          public class SkyColorMixin {
+              @Inject(method = "getSkyColor", at = @At("RETURN"), cancellable = true, require = 0)
+              private void mixpacks$sky(Vec3d pos, float delta, CallbackInfoReturnable<Integer> info) {
+                  if (Extras.hasSky()) info.setReturnValue(Extras.skyColor(info.getReturnValue()));
+              }
+          }
+          EOF
+
+          cat > "$J/mixin/HandSizeMixin.java" <<'EOF'
+          package mixpacks.mixin;
+
+          import mixpacks.Extras;
+          import net.minecraft.client.render.VertexConsumerProvider;
+          import net.minecraft.client.render.item.HeldItemRenderer;
+          import net.minecraft.client.util.math.MatrixStack;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.ModelTransformationMode;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(HeldItemRenderer.class)
+          public class HandSizeMixin {
+              @Inject(method = "renderItem(Lnet/minecraft/entity/LivingEntity;Lnet/minecraft/item/ItemStack;Lnet/minecraft/item/ModelTransformationMode;ZLnet/minecraft/client/util/math/MatrixStack;Lnet/minecraft/client/render/VertexConsumerProvider;I)V",
+                      at = @At("HEAD"), require = 0)
+              private void mixpacks$size(LivingEntity entity, ItemStack stack, ModelTransformationMode mode,
+                                         boolean left, MatrixStack matrices, VertexConsumerProvider consumers,
+                                         int light, CallbackInfo info) {
+                  float size = Extras.size(stack);
+                  if (size != 1f) matrices.scale(size, size, size);
+              }
+          }
+          EOF
+
+          cat > "$J/Extras.java" <<'EOF'
+          package mixpacks;
+
+          import java.awt.Color;
+          import java.awt.Graphics2D;
+          import java.awt.RenderingHints;
+          import java.awt.image.BufferedImage;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.regex.Pattern;
+          import javax.imageio.ImageIO;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.registry.Registries;
+
+          /** Цвет неба, обводка, размер предметов и свои картинки. */
+          public final class Extras {
+              private static final int NONE = -1, RAINBOW = -2;
+
+              public static final List<Category> CATEGORIES = List.of(
+                      category("x_sky", "Цвет неба", ""),
+                      category("x_glow", "Glow", ""),
+                      category("x_size_sword", "Мечи", "netherite_sword"),
+                      category("x_size_mace", "Булава", "mace"),
+                      category("x_size_totem", "Тотемы", "totem_of_undying"),
+                      category("x_size_apple", "Яблоки", "golden_apple"),
+                      category("x_size_pearl", "Перлы", "ender_pearl"),
+                      category("x_size_exp", "Опыт", "experience_bottle"));
+
+              private static final List<String> SKY = List.of(
+                      "#c:B58CFF:Сиреневое", "#c:FF9AC8:Розовое", "#c:FF6A5A:Алое", "#c:FFA64D:Закат",
+                      "#c:FFE08A:Золотое", "#c:6EE7B7:Мятное", "#c:3FD6E0:Бирюзовое", "#c:3F6BFF:Синее",
+                      "#c:C9D3E0:Туман", "#c:2A2440:Космос");
+              private static final List<String> GLOW = List.of(
+                      "#c:rainbow:Радужный", "#c:FF3B30:Красный", "#c:FF9500:Оранжевый", "#c:FFD60A:Жёлтый",
+                      "#c:35C759:Зелёный", "#c:6EE7B7:Мятный", "#c:35E0E0:Бирюзовый", "#c:2F7BFF:Синий",
+                      "#c:9B35F0:Фиолетовый", "#c:FF4FA3:Розовый", "#c:101010:Чёрный");
+              private static final List<String> SIZES = List.of(
+                      "#s:0.5:50%", "#s:0.75:75%", "#s:1.25:125%", "#s:1.5:150%", "#s:2.0:200%");
+
+              private static final Map<String, List<String>> TARGETS = Map.of(
+                      "swords", List.of("netherite_sword", "diamond_sword"),
+                      "mace", List.of("mace"),
+                      "totem", List.of("totem_of_undying"),
+                      "charka", List.of("enchanted_golden_apple"),
+                      "gapple", List.of("golden_apple"),
+                      "carrot", List.of("golden_carrot"),
+                      "chorus", List.of("chorus_fruit"),
+                      "pearl", List.of("ender_pearl"),
+                      "exp", List.of("experience_bottle"));
+
+              private static volatile int glow = NONE, sky = NONE;
+              private static volatile Map<String, Float> sizes = Map.of();
+
+              private Extras() {}
+
+              private static Category category(String id, String title, String icon) {
+                  return new Category(id, title, Pattern.compile("(?!)"),
+                          icon.isEmpty() ? List.of() : List.of("textures/item/" + icon + ".png"));
+              }
+
+              public static boolean is(Category category) {
+                  return category.id().startsWith("x_");
+              }
+
+              public static boolean option(String name) {
+                  return name != null && (name.startsWith("#c:") || name.startsWith("#s:"));
+              }
+
+              public static String title(String option) {
+                  return option.substring(option.lastIndexOf(':') + 1);
+              }
+
+              private static String value(String option) {
+                  return option.substring(3, option.lastIndexOf(':'));
+              }
+
+              public static List<String> options(Category category) {
+                  if (category.id().equals("x_sky")) return SKY;
+                  return category.id().equals("x_glow") ? GLOW : SIZES;
+              }
+
+              // ---------- Применение ----------
+
+              private static int color(String option) {
+                  try {
+                      if (!option(option)) return NONE;
+                      String value = value(option);
+                      return value.equals("rainbow") ? RAINBOW : Integer.parseInt(value, 16);
+                  } catch (Exception e) {
+                      return NONE;
+                  }
+              }
+
+              public static void update(Map<String, String> choice) {
+                  sky = color(choice.get("x_sky"));
+                  glow = color(choice.get("x_glow"));
+                  Map<String, Float> result = new HashMap<>();
+                  choice.forEach((id, option) -> {
+                      if (!id.startsWith("x_size_") || !option(option)) return;
+                      try {
+                          result.put(id, Math.max(0.25f, Math.min(3f, Float.parseFloat(value(option)))));
+                      } catch (NumberFormatException ignored) {
+                          // неверное значение в настройках
+                      }
+                  });
+                  sizes = Map.copyOf(result);
+              }
+
+              public static int glowColor() {
+                  if (glow != RAINBOW) return glow;
+                  float hue = System.currentTimeMillis() % 4000 / 4000f;
+                  return Color.HSBtoRGB(hue, 0.9f, 1f) & 0xFFFFFF;
+              }
+
+              public static boolean hasSky() {
+                  return sky >= 0;
+              }
+
+              /** Сохраняет яркость обычного неба, поэтому ночь остаётся ночью. */
+              public static int skyColor(int original) {
+                  int max = Math.max(original >> 16 & 255, Math.max(original >> 8 & 255, original & 255));
+                  int result = 0xFF000000;
+                  for (int shift = 16; shift >= 0; shift -= 8) {
+                      result |= (sky >> shift & 255) * max / 255 << shift;
+                  }
+                  return result;
+              }
+
+              public static float size(ItemStack stack) {
+                  Map<String, Float> map = sizes;
+                  if (map.isEmpty() || stack.isEmpty()) return 1f;
+                  String item = Registries.ITEM.getId(stack.getItem()).getPath();
+                  String id = item.endsWith("_sword") ? "x_size_sword"
+                          : item.equals("mace") ? "x_size_mace"
+                          : item.equals("totem_of_undying") ? "x_size_totem"
+                          : item.endsWith("golden_apple") ? "x_size_apple"
+                          : item.equals("ender_pearl") ? "x_size_pearl"
+                          : item.equals("experience_bottle") ? "x_size_exp" : "";
+                  return map.getOrDefault(id, 1f);
+              }
+
+              // ---------- Картинки карточек ----------
+
+              public static BufferedImage preview(Category category, String option) {
+                  if (category.id().equals("x_sky")) return skyPreview(option);
+                  if (category.id().equals("x_glow")) return glowPreview(option);
+                  BufferedImage icon = Previews.read(Library.VANILLA, "minecraft/" + category.icons().get(0));
+                  if (icon == null) return null;
+                  float scale = option.isEmpty() ? 1f : Float.parseFloat(value(option));
+                  int size = Math.round(32 * scale);
+                  BufferedImage out = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+                  Graphics2D g = out.createGraphics();
+                  g.drawImage(icon, 32 - size / 2, 32 - size / 2, size, size, null);
+                  g.dispose();
+                  return out;
+              }
+
+              private static BufferedImage skyPreview(String option) {
+                  int color = option.isEmpty() ? 0x78A7FF : color(option);
+                  BufferedImage out = new BufferedImage(64, 48, BufferedImage.TYPE_INT_ARGB);
+                  for (int py = 0; py < 48; py++) {
+                      float white = py / 48f * 0.45f;
+                      int line = 0xFF000000;
+                      for (int shift = 16; shift >= 0; shift -= 8) {
+                          int v = color >> shift & 255;
+                          line |= Math.round(v + (255 - v) * white) << shift;
+                      }
+                      for (int px = 0; px < 64; px++) out.setRGB(px, py, line);
+                  }
+                  Graphics2D g = out.createGraphics();
+                  g.setColor(new Color(255, 255, 255, 190));
+                  g.fillRect(10, 14, 18, 4);
+                  g.fillRect(14, 10, 10, 4);
+                  g.fillRect(36, 26, 20, 4);
+                  g.dispose();
+                  return out;
+              }
+
+              private static BufferedImage glowPreview(String option) {
+                  int color = option.isEmpty() ? 0xFFFFFF : color(option);
+                  int[][] parts = {{8, 2, 8, 8}, {4, 10, 16, 12}, {8, 22, 8, 12}};
+                  BufferedImage out = new BufferedImage(24, 36, BufferedImage.TYPE_INT_ARGB);
+                  for (int[] p : parts) {
+                      for (int py = p[1] - 1; py <= p[1] + p[3]; py++) {
+                          int line = color == RAINBOW ? Color.HSBtoRGB(py / 36f, 0.9f, 1f) : 0xFF000000 | color;
+                          for (int px = p[0] - 1; px <= p[0] + p[2]; px++) out.setRGB(px, py, line);
+                      }
+                  }
+                  Graphics2D g = out.createGraphics();
+                  g.setColor(new Color(0x3A404E));
+                  for (int[] p : parts) g.fillRect(p[0], p[1], p[2], p[3]);
+                  g.dispose();
+                  return out;
+              }
+
+              // ---------- Своя картинка ----------
+
+              private static List<String> targets(Category category) {
+                  if (Library.talisman(category) != null) return List.of("totem_of_undying");
+                  return TARGETS.getOrDefault(category.id(), List.of());
+              }
+
+              public static boolean canCreate(Category category) {
+                  return !targets(category).isEmpty();
+              }
+
+              /** Делает из картинки маленький ресурспак. Возвращает имя папки или null. */
+              public static String createPack(Category category, Path file) {
+                  if (!canCreate(category)) return null;
+                  try {
+                      BufferedImage source = ImageIO.read(file.toFile());
+                      if (source == null) return null;
+                      int longest = Math.max(source.getWidth(), source.getHeight());
+                      int size = 16;
+                      while (size < longest && size < 128) size *= 2;
+                      float scale = longest > size ? (float) size / longest : Math.max(1, size / longest);
+                      int dw = Math.max(1, Math.round(source.getWidth() * scale));
+                      int dh = Math.max(1, Math.round(source.getHeight() * scale));
+                      BufferedImage image = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
+                      Graphics2D g = image.createGraphics();
+                      if (scale < 1f) {
+                          g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                      }
+                      g.drawImage(source, (size - dw) / 2, (size - dh) / 2, dw, dh, null);
+                      g.dispose();
+
+                      String base = file.getFileName().toString().replaceAll("\\.[^.]*$", "")
+                              .replaceAll("[^\\p{L}\\p{N} _-]", "").trim();
+                      String name = "Свой " + category.title() + " " + base;
+                      Path folder = PackLibrary.folder().resolve(name);
+                      for (int i = 2; Files.exists(folder); i++) {
+                          folder = PackLibrary.folder().resolve(name + " " + i);
+                      }
+                      Path textures = folder.resolve("assets/minecraft/textures/item");
+                      Files.createDirectories(textures);
+                      Files.writeString(folder.resolve("pack.mcmeta"),
+                              "{\"pack\":{\"pack_format\":46,\"description\":\"MixPacks\"}}");
+                      for (String target : targets(category)) {
+                          ImageIO.write(image, "png", textures.resolve(target + ".png").toFile());
+                      }
+                      if (category.id().equals("charka")) {
+                          Path models = folder.resolve("assets/minecraft/models/item");
+                          Files.createDirectories(models);
+                          Files.writeString(models.resolve("enchanted_golden_apple.json"),
+                                  "{\"parent\":\"minecraft:item/generated\",\"textures\":"
+                                          + "{\"layer0\":\"minecraft:item/enchanted_golden_apple\"}}");
+                      }
+                      return folder.getFileName().toString();
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Своя картинка: {}", e.toString());
+                      return null;
+                  }
+              }
+          }
+          EOF
+
+          cat > /tmp/patch15.py <<'PYEOF'
+          import pathlib, re, sys
+          ROOT = pathlib.Path('src/main/java/mixpacks')
+
+          def sub(name, old, new):
+              path = ROOT / name
+              text = path.read_text('utf-8')
+              pattern = r'\s+'.join(re.escape(t) for t in old.split())
+              text, n = re.subn(pattern, lambda m: new, text)
+              if n == 0:
+                  print('::error::Не найдено место в ' + name + ': ' + old[:80])
+                  sys.exit(1)
+              path.write_text(text, 'utf-8')
+
+          sub('Library.java', 'list.addAll(Category.ALL);',
+              'list.addAll(Category.ALL);\n list.addAll(Extras.CATEGORIES);')
+          sub('Library.java', 'public static List<String> available(Category category) {',
+              '''public static List<String> available(Category category) {
+                  if (Extras.is(category)) return Extras.options(category);''')
+          sub('Library.java', 'return COLOR.equals(name) ? COLOR_PACK : PackLibrary.get(name);',
+              '''if (Extras.option(name)) return new PackLibrary.Pack(name, 0, Map.of());
+                  return COLOR.equals(name) ? COLOR_PACK : PackLibrary.get(name);''')
+          sub('Previews.java', 'boolean vanilla = pack.name().isEmpty();',
+              '''boolean vanilla = pack.name().isEmpty();
+                  if (Extras.is(cat)) return Extras.preview(cat, pack.name());''')
+          sub('MixConfig.java', 'Map<String, String> choice = get();',
+              'Map<String, String> choice = get();\n Extras.update(choice);')
+
+          S = 'MixScreen.java'
+          sub(S, 'add(rows, "sky", Items.CLOCK);', '''add(rows, "sky", Items.CLOCK);
+                  add(rows, "x_sky", Items.LIGHT_BLUE_DYE);
+                  add(rows, "x_glow", Items.GLOW_INK_SAC);
+                  rows.add(new Row("РАЗМЕР В РУКЕ", null, null));
+                  add(rows, "x_size_sword", Items.NETHERITE_SWORD);
+                  add(rows, "x_size_mace", Items.MACE);
+                  add(rows, "x_size_totem", Items.TOTEM_OF_UNDYING);
+                  add(rows, "x_size_apple", Items.GOLDEN_APPLE);
+                  add(rows, "x_size_pearl", Items.ENDER_PEARL);
+                  add(rows, "x_size_exp", Items.EXPERIENCE_BOTTLE);''')
+          sub(S, 'if (pack.equals(Library.COLOR)) return "Свой цвет";',
+              '''if (pack.equals(Library.COLOR)) return "Свой цвет";
+                  if (Extras.option(pack)) return Extras.title(pack);''')
+          sub(S, 'else if (pack == null) tooltip = "Обычный вид";',
+              '''else if (pack == null) tooltip = "Обычный вид";
+                          else if (pack.startsWith("#s:")) tooltip = title(pack) + "  (ПКМ: всем предметам)";
+                          else if (Extras.option(pack)) tooltip = title(pack);''')
+          sub(S, 'if (!names.isEmpty()) mix.put(',
+              'if (!names.isEmpty() && !id.startsWith("x_size")) mix.put(')
+          sub(S, 'if (button(c, "Каталог паков", sideX, line(4), SIDE_W, HOVER, mx, my)) tooltip = "Найти и скачать паки";',
+              '''if (button(c, "Каталог", sideX, line(4), half, HOVER, mx, my)) tooltip = "Найти и скачать паки";
+                  if (button(c, "+ Свой", sideX + half + 4, line(4), half,
+                          Extras.canCreate(category) ? HOVER : SIDE, mx, my)) {
+                      tooltip = Extras.canCreate(category) ? "Поставить свою картинку" : "Для этого раздела нужен целый пак";
+                  }''')
+          sub(S, '} else if (in(mx, my, sideX, line(4), SIDE_W, 17)) {',
+              '''} else if (in(mx, my, sideX + half + 4, line(4), half, 17)) {
+                      pickImage();
+                  } else if (in(mx, my, sideX, line(4), half, 17)) {''')
+          sub(S, 'Path target = PackLibrary.folder().resolve(name);',
+              '''String lower = name.toLowerCase(Locale.ROOT);
+                      if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+                          if (addImage(category, path)) added++;
+                          else skipped++;
+                          continue;
+                      }
+                      Path target = PackLibrary.folder().resolve(name);''')
+          sub(S, 'private boolean clickButton(double mx, double my, int half) {',
+              '''private boolean addImage(Category target, Path file) {
+                  String name = Extras.createPack(target, file);
+                  if (name == null) return false;
+                  remember();
+                  choice.put(target.id(), name);
+                  return true;
+              }
+
+              private void pickImage() {
+                  if (!Extras.canCreate(category)) {
+                      say("Для этого раздела нужен целый пак");
+                      return;
+                  }
+                  Category target = category;
+                  CompletableFuture.supplyAsync(() -> org.lwjgl.util.tinyfd.TinyFileDialogs.tinyfd_openFileDialog(
+                          "MixPacks: PNG / JPG", "", null, null, false)
+                  ).thenAccept(file -> {
+                      if (file == null) return;
+                      MinecraftClient.getInstance().execute(() -> {
+                          boolean ok = addImage(target, Path.of(file));
+                          if (ok) rescan();
+                          say(ok ? "Картинка добавлена, нажмите Применить" : "Не удалось открыть картинку");
+                      });
+                  });
+              }
+
+              private boolean clickButton(double mx, double my, int half) {''')
+          PYEOF
+          python3 /tmp/patch15.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-1.5
+          path: build/libs/
