@@ -1,0 +1,155 @@
+name: MixPacks 1.7
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract17.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          path = pathlib.Path('.github/workflows/v16.yml')
+          text = path.read_text('utf-8') if path.exists() else ''
+          start = text.find('run: |\n')
+          end = text.rfind('- uses: actions/setup-java')
+          if start < 0 or end < 0 or 'MixPacks-1.6' not in text:
+              print('::error::Файл v16.yml не найден или вставлен не полностью')
+              sys.exit(1)
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare16.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract17.py
+          bash -e /tmp/prepare16.sh
+          sed -i "s/version = '1.6.0'/version = '1.7.0'/" build.gradle
+          sed -i 's/"version": "1.6.0"/"version": "1.7.0"/' src/main/resources/fabric.mod.json
+
+          cat > /tmp/patch17.py <<'PYEOF'
+          import json, pathlib, re, sys
+          ROOT = pathlib.Path('src/main/java/mixpacks')
+
+          def fail(name, what):
+              print('::error::Не найдено место в ' + name + ': ' + what[:80])
+              sys.exit(1)
+
+          def sub(name, old, new):
+              path = ROOT / name
+              text = path.read_text('utf-8')
+              pattern = r'\s+'.join(re.escape(t) for t in old.split())
+              text, n = re.subn(pattern, lambda m: new, text)
+              if n == 0:
+                  fail(name, old)
+              path.write_text(text, 'utf-8')
+
+          # Рисунки мода убраны
+          sub('Library.java', 'names.addAll(Generated.options(category));', '')
+          sub('MixConfig.java', 'if (loaded != null) selected.putAll(loaded);',
+              '''if (loaded != null) selected.putAll(loaded);
+                              selected.replaceAll((key, value) -> !value.startsWith("#g:") ? value
+                                      : key.contains("tal_") ? Library.COLOR : "");
+                              selected.values().removeIf(String::isEmpty);''')
+
+          # Объёмные тотемы на талисманах
+          sub('Library.java', '} catch (Exception e) { MixPacksClient.LOG.warn("Талисман {}: {}"',
+              '''    adoptModel(t, pack, png, files);
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Талисман {}: {}"''')
+          sub('Library.java', 'static synchronized Path tempFile(',
+              '''static void adoptModel(Talisman t, PackLibrary.Pack pack, Path png,
+                                         Map<String, Path> files) throws IOException {
+                  Path model = pack.files().get("minecraft/models/item/totem_of_undying.json");
+                  if (model == null || !png.equals(pack.files().get(TOTEM))) return;
+                  String own = "\\"mixpacks:item/" + t.id() + "\\"";
+                  String json = Files.readString(model)
+                          .replace("\\"minecraft:item/totem_of_undying\\"", own)
+                          .replace("\\"item/totem_of_undying\\"", own);
+                  files.put("mixpacks/models/item/" + t.id() + ".json", text(json));
+                  for (Category cat : Category.ALL) {
+                      if (!cat.id().equals("totem")) continue;
+                      PackLibrary.collect(cat, pack).forEach((key, path) -> {
+                          if (!cat.matches(key)) files.putIfAbsent(key, path);
+                      });
+                  }
+              }
+
+              static synchronized Path tempFile(''')
+
+          # Подборки
+          indication = 'indicationtotems rainbow-tals-funtime'
+          gothic = '''samurai holy-demonic-pvp-pack darkness-netherite-armor devilaura torrezx-demon-fire
+              torrezx-demon-soul-fire demon-mace berserktotem lx_totem cross-totem dark-totem crystalcore-totem
+              dark-katana dark-castle-inventory gothic-pixel-font fraktur diamond-sword-plus death-scythe-mace
+              fyze-halloween-texture-pack enderpabn galactuspvp d4rkspire-crystals torrezx-hollow-night-totem'''
+          armor = '''white-netherite-armor clean-netherite-armor barebones-classic-style-netherite-armor
+              red-netherite-armor-and-tools diamond-armor-netherite-style netherite-lite-fps-boost
+              32x-classic-netherite-armor amethyst-armor-netherite-style gold-armor-netherite-style
+              iron-armor-netherite-style ruby-armor-netherite-style emerald-armor-netherite-style
+              copper-armor-netherite-style netherite-armors-revamp amethyst-silence-netherite-armor
+              darkness-netherite-armor enderpabn samurai ghost-of-tsushima-ghost-set
+              fine-armoury drodis-arsenal fancy-gear armory-conglomery spryzeens-knight-armor
+              armor-reimagined armory-reforged artisans-armory armors-stuff mandalorian-armor life-series-armor
+              glowing-3d-armor indianbattles-durability-overlay showy-durability-plus-overlay'''
+          katanas = '''jckatana katana-texture dark-katana japanese-katanas chainsaw-katana katana-by-beluimem
+              phantas-3d-katanas sword-to-katana xeons-katanas luishs-katanas katana-yamato
+              akames-katana-murasame simple-katana-swords katana-yamato-remastered vanilla-katanas
+              netherite-sword-removed-to-rgb-katana stk katana-sword'''
+          scythes = '''netherite-sword-plus diamond-sword-plus swords-to-scythes scythes-galore
+              neth-golden-sword-plus-scythe scythes-strippypajamas cool-scythe scythe-mace manepears-scythe
+              mace-mayhem-scythe mace-to-scythe-by-krishnq scythe-able-mace the-scythe-mace death-scythe-mace
+              scythe-of-mace foxxs-scythe-mace scythe-texture-pack demon-mace heavy-scythe'''
+          totems = '''berserktotem lx_totem demon_slayer-totem cross-totem dark-totem torrezx-hollow-night-totem
+              crystalcore-totem haimiya-totem cool-totem-theobaldthebird egg-like-totem uwu-totem old-totem
+              alya-totem-roshindere mikutotem miku-totems card-of-uno-reverse oiiaoiia animated-hello-kitty
+              blinking-totem verity-totem-eng totem-of-undying-perona ellen-totem
+              teddy glowing-3d-totem animated-totem-of-undying totem-da-capoeira 3d-totem
+              totem-of-marlowww uno-reverse-card-totem watch-of-undying animated-axolotl-totem animated-cat-totem
+              hamster-of-undying evernight-totem-animation akame-resourse-pack totem-of-autism zickzack-v5
+              zickzack-v4-black-edition zickzack-v5-golden-ruby'''
+
+          def tab(title, slugs):
+              ids = json.dumps(slugs.split(), separators=(',', ':'))
+              return '{"' + title + '", ' + json.dumps('ids:' + ids) + '}'
+
+          def replace_tab(old, new):
+              path = ROOT / 'CatalogScreen.java'
+              text = path.read_text('utf-8')
+              pattern = r'\{"' + old + r'",\s*"(?:[^"\\]|\\.)*"\}'
+              text, n = re.subn(pattern, lambda m: new, text, count=1)
+              if n == 0:
+                  fail('CatalogScreen.java', old)
+              path.write_text(text, 'utf-8')
+
+          replace_tab('FunTime', tab('Индикация', indication) + ',\n' + tab('Готика', gothic))
+          replace_tab('Броня', tab('Броня', armor) + ',\n' + tab('Катаны', katanas) + ',\n' + tab('Косы', scythes))
+          replace_tab('Тотемы', tab('Тотемы', totems))
+
+          C = 'CatalogScreen.java'
+          sub(C, 'i * 15', 'i * tabStep()')
+          sub(C, '74, 14', '74, tabStep() - 1')
+          sub(C, 'x + 13, ty + 4,', 'x + 13, ty + (tabStep() - 8) / 2,')
+          sub(C, 'private void downloadMany() {', '''private int tabStep() {
+                  return Math.max(10, Math.min(16, (bottom() - top()) / TABS.length));
+              }
+
+              private boolean curated() {
+                  return current == null || current.startsWith("ids:");
+              }
+
+              private void downloadMany() {''')
+          sub(C, 'for (int i = scroll / ROW; i < entries.size() && count < 20; i++) {',
+              'for (int i = curated() ? 0 : scroll / ROW; i < entries.size() && (curated() || count < 20); i++) {')
+          sub(C, '"Скачать 20"', 'curated() ? "Скачать все" : "Скачать 20"')
+          PYEOF
+          python3 /tmp/patch17.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-1.7
+          path: build/libs/
