@@ -1,0 +1,354 @@
+name: MixPacks 1.6
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract16.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          folder = pathlib.Path('.github/workflows')
+          marks = {'build.yml': 'CatalogScreen.java', 'v13.yml': 'MixPacks-1.3',
+                   'v14.yml': 'MixPacks-1.4', 'v15.yml': 'MixPacks-1.5'}
+          bad = []
+          for name, mark in marks.items():
+              path = folder / name
+              if not path.exists():
+                  bad.append(name + ' (файла нет)')
+              elif mark not in path.read_text('utf-8'):
+                  bad.append(name + ' (вставлен не полностью)')
+          if bad:
+              print('::error::Исправьте файлы: ' + ', '.join(bad))
+              sys.exit(1)
+          text = (folder / 'v15.yml').read_text('utf-8')
+          start = text.find('run: |\n')
+          end = text.rfind('- uses: actions/setup-java')
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare15.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract16.py
+          bash -e /tmp/prepare15.sh
+          sed -i "s/version = '1.5.0'/version = '1.6.0'/" build.gradle
+          sed -i 's/"version": "1.5.0"/"version": "1.6.0"/' src/main/resources/fabric.mod.json
+
+          cat > src/main/java/mixpacks/Generated.java <<'EOF'
+          package mixpacks;
+
+          import java.awt.image.BufferedImage;
+          import java.io.IOException;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+          import javax.imageio.ImageIO;
+
+          /** Скины, которые мод рисует сам, без ресурспаков. */
+          public final class Generated {
+              private record Paint(String title, int top, int bottom) {}
+              private record Style(String title, String[] rows) {}
+
+              private static final Map<String, Paint> PAINTS = new LinkedHashMap<>();
+              private static final Map<String, Style> STYLES = new LinkedHashMap<>();
+              private static final Map<String, Map<String, Path>> CACHE = new ConcurrentHashMap<>();
+              private static final Map<String, List<String>> ITEMS = Map.of(
+                      "swords", List.of("netherite_sword", "diamond_sword"),
+                      "mace", List.of("mace"),
+                      "charka", List.of("enchanted_golden_apple"),
+                      "gapple", List.of("golden_apple"),
+                      "pearl", List.of("ender_pearl"));
+
+              static {
+                  paint("sunset", "Закат", 0xFFB347, 0xFF3D77);
+                  paint("lava", "Лава", 0xFFD23F, 0xE0260B);
+                  paint("ocean", "Океан", 0x5CF2E3, 0x1C5BFF);
+                  paint("neon", "Неон", 0xFF3DF2, 0x3DF5FF);
+                  paint("aurora", "Аврора", 0x6BFFA8, 0x8A4DFF);
+                  paint("galaxy", "Галактика", 0xB06BFF, 0x2A1E8C);
+                  paint("sakura", "Сакура", 0xFFE1EE, 0xFF7DB2);
+                  paint("toxic", "Токсик", 0xE4FF4D, 0x37B51F);
+                  paint("ice", "Лёд", 0xFFFFFF, 0x8FD3FF);
+                  paint("blood", "Кровь", 0xFF4040, 0x6B0010);
+                  paint("gold", "Золото", 0xFFF0A0, 0xE09A10);
+                  paint("emerald", "Изумруд", 0x7DFFB0, 0x0E8F50);
+                  paint("violet", "Фиолет", 0xC79BFF, 0x7A2BE8);
+                  paint("sky", "Небесный", 0xBFE6FF, 0x4B9BFF);
+                  paint("white", "Белый", 0xFFFFFF, 0xD5DAE5);
+                  paint("shadow", "Тень", 0x6A7082, 0x23252E);
+
+                  // Левая половина рисунка 16x16, правая отражается
+                  style("skull", "Череп", "........", "....dddd", "...dllll", "..dlllll", "..dlllll", "..dlkkll",
+                          "..dlkkll", "..dllllk", "..dmllll", "...dmlll", "....dlwd", "....dlwd", "....dmmd",
+                          ".....ddd", "........", "........");
+                  style("heart", "Сердце", "........", "........", "..ddd...", ".dlmmd..", "dlwlmmdd", "dlwlmmmm",
+                          "dllmmmmm", "dlmmmmmm", ".dmmmmmm", "..dmmmmm", "...dmmmm", "....dmmm", ".....dmm",
+                          "......dm", ".......d", "........");
+                  style("crystal", "Кристалл", ".......d", "......dl", ".....dlw", "....dllw", "...dlllw", "...dmllw",
+                          "...dmmll", "...dmmll", "...dmmml", "...dmmml", "...dmmmm", "....dmmm", ".....dmm",
+                          "......dm", ".......d", "........");
+                  style("ghost", "Призрак", "........", ".....ddd", "....dlll", "...dllll", "..dlllll", "..dlkkll",
+                          "..dlkkll", "..dlllll", ".ddllllk", "dlllllll", ".ddmllll", "..dmllll", "..dmmlll",
+                          "..dmdmml", "..dd.ddm", ".......d");
+                  style("flower", "Цветок", "........", ".....ddd", "....dlll", "..dddmll", ".dlldmmm", ".dllmmww",
+                          ".dlmmwww", "..dmmwww", "..dlmmww", ".dllmdmm", "..ddd.dd", ".......g", "....gg.g",
+                          ".....ggg", ".......g", ".......g");
+                  style("mushroom", "Гриб", "........", ".....ddd", "...ddmmm", "..dmmwwm", ".dmmmwwm", ".dmmmmmm",
+                          "dmwwmmmm", "dmwwmmml", "dddddddd", "....dwww", "....dwww", "....dwkw", "....dwww",
+                          "....dwww", ".....ddd", "........");
+                  style("flame", "Пламя", ".......d", "......dm", "......dm", "..d..dmm", "..md.dml", ".dmmdmml",
+                          ".dmmmmll", "dmmmmlll", "dmmmllll", "dmmllllw", "dmmlllww", "dmmllwww", ".dmllwww",
+                          ".dmmlwww", "..ddmmll", "....dddd");
+                  style("star", "Звезда", ".......d", "......dl", "......dl", ".....dll", ".....dlw", "dddddllw",
+                          "dlllllww", ".dlllwww", "..dmllww", "...dmlll", "...dmlll", "..dmmmll", "..dmmmdm",
+                          ".dmmdd.d", ".ddd....", "........");
+                  style("crown", "Корона", "........", "........", "d......d", "md....dl", "dld...dl", "dlmd.dll",
+                          "dllmdmll", "dlllmlll", "dlllllll", "dlwlllww", "dlwlllww", "dmmmmmmm", "dddddddd",
+                          "dmmmmmmm", "dddddddd", "........");
+                  style("cat", "Кот", "........", ".dd.....", ".dld....", ".dmld...", ".dmldddd", ".dllllll",
+                          "dlllllll", "dllkklll", "dllkwlll", "dlllllll", "dwwllllk", "dmllllll", ".dmmllll",
+                          "..ddmmmm", "....dddd", "........");
+                  style("robot", "Робот", ".......d", ".......m", "....dddd", "..ddllll", "..dlllll", "..dkkkkk",
+                          "..dkwwkk", "..dkwwkk", "..dkkkkk", "..dlllll", "..dlkwkw", "..dmmmmm", "...ddddd",
+                          ".dlmmmmm", ".dlmmmmm", "..dddddd");
+                  style("eye", "Глаз", "........", "........", "........", ".....ddd", "...ddlll", "..dlllmm",
+                          ".dwwlmmk", "dwwwlmkk", "dwwwlmkk", ".dwwlmmk", "..dwwlmm", "...ddwll", ".....ddd",
+                          "........", "........", "........");
+              }
+
+              private Generated() {}
+
+              private static void paint(String id, String title, int top, int bottom) {
+                  PAINTS.put(id, new Paint(title, top, bottom));
+              }
+
+              private static void style(String id, String title, String... rows) {
+                  STYLES.put(id, new Style(title, rows));
+              }
+
+              public static boolean is(String name) {
+                  return name != null && name.startsWith("#g:");
+              }
+
+              private static boolean totem(Category category) {
+                  return category.id().equals("totem") || Library.talisman(category) != null;
+              }
+
+              public static List<String> options(Category category) {
+                  List<String> names = new ArrayList<>();
+                  if (totem(category)) {
+                      STYLES.forEach((id, s) -> names.add("#g:" + id + ":" + s.title()));
+                  } else if (category.id().startsWith("armor_") || ITEMS.containsKey(category.id())) {
+                      PAINTS.forEach((id, p) -> names.add("#g:" + id + ":" + p.title()));
+                  }
+                  return names;
+              }
+
+              public static PackLibrary.Pack pack(Category category, String name) {
+                  return new PackLibrary.Pack(name, 1, collect(category, name));
+              }
+
+              public static Map<String, Path> collect(Category category, String name) {
+                  return CACHE.computeIfAbsent(category.id() + "|" + name, key -> {
+                      try {
+                          return build(category, name.substring(3, name.lastIndexOf(':')));
+                      } catch (Exception e) {
+                          MixPacksClient.LOG.warn("Встроенный скин {}: {}", name, e.toString());
+                          return Map.of();
+                      }
+                  });
+              }
+
+              private static Path save(BufferedImage image) throws IOException {
+                  Path file = Library.tempFile(".png");
+                  ImageIO.write(image, "png", file.toFile());
+                  return file;
+              }
+
+              private static Map<String, Path> build(Category category, String id) throws IOException {
+                  Map<String, Path> files = new HashMap<>();
+                  String item = "minecraft/textures/item/";
+                  Library.Talisman t = Library.talisman(category);
+                  Style style = STYLES.get(id);
+                  if (totem(category)) {
+                      if (style == null) return files;
+                      Path png = save(sprite(style.rows(), t == null ? 0xFFC83D : t.color()));
+                      if (t == null) {
+                          files.put(item + "totem_of_undying.png", png);
+                          return files;
+                      }
+                      files.put("mixpacks/textures/item/" + t.id() + ".png", png);
+                      files.put("mixpacks/items/" + t.id() + ".json", Library.text(
+                              "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"mixpacks:item/" + t.id() + "\"}}"));
+                      files.put("mixpacks/models/item/" + t.id() + ".json", Library.text(
+                              "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mixpacks:item/"
+                                      + t.id() + "\"}}"));
+                      return files;
+                  }
+
+                  Paint paint = PAINTS.get(id);
+                  if (paint == null) return files;
+                  if (category.id().startsWith("armor_")) {
+                      String material = category.id().substring(6);
+                      String base = "minecraft/textures/entity/equipment/";
+                      add(files, base + "humanoid/" + material + ".png", null, paint);
+                      add(files, base + "humanoid_leggings/" + material + ".png", null, paint);
+                      for (String part : List.of("helmet", "chestplate", "leggings", "boots")) {
+                          add(files, item + material + "_" + part + ".png", null, paint);
+                      }
+                      return files;
+                  }
+                  for (String target : ITEMS.getOrDefault(category.id(), List.of())) {
+                      boolean charka = target.equals("enchanted_golden_apple");
+                      add(files, item + target + ".png", charka ? item + "golden_apple.png" : null, paint);
+                      if (charka) {
+                          files.put("minecraft/models/item/" + target + ".json", Library.text(
+                                  "{\"parent\":\"minecraft:item/generated\",\"textures\":"
+                                          + "{\"layer0\":\"minecraft:item/enchanted_golden_apple\"}}"));
+                      }
+                  }
+                  return files;
+              }
+
+              private static void add(Map<String, Path> files, String key, String source, Paint paint) throws IOException {
+                  BufferedImage image = Previews.read(Library.VANILLA, source == null ? key : source);
+                  if (image != null) files.put(key, save(tint(image, paint)));
+              }
+
+              private static int light(int p) {
+                  return Math.max(p >> 16 & 255, Math.max(p >> 8 & 255, p & 255));
+              }
+
+              private static int blend(int a, int b, float t) {
+                  int result = 0;
+                  for (int shift = 16; shift >= 0; shift -= 8) {
+                      int from = a >> shift & 255, to = b >> shift & 255;
+                      result |= Math.max(0, Math.min(255, Math.round(from + (to - from) * t))) << shift;
+                  }
+                  return result;
+              }
+
+              private static BufferedImage tint(BufferedImage image, Paint paint) {
+                  int w = image.getWidth(), h = image.getHeight(), brightest = 1;
+                  for (int y = 0; y < h; y++) {
+                      for (int x = 0; x < w; x++) {
+                          int p = image.getRGB(x, y);
+                          if (p >>> 24 != 0) brightest = Math.max(brightest, light(p));
+                      }
+                  }
+                  int block = w == h ? h : Math.max(1, w / 4);
+                  BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+                  for (int y = 0; y < h; y++) {
+                      int base = blend(paint.top(), paint.bottom(), y % block / (float) Math.max(1, block - 1));
+                      for (int x = 0; x < w; x++) {
+                          int p = image.getRGB(x, y);
+                          if (p >>> 24 == 0) continue;
+                          float k = light(p) / (float) brightest;
+                          int color = blend(0x08080C, base, Math.min(1f, 0.18f + k * 0.95f));
+                          if (k > 0.85f) color = blend(color, 0xFFFFFF, (k - 0.85f) * 2.5f);
+                          out.setRGB(x, y, p & 0xFF000000 | color);
+                      }
+                  }
+                  return out;
+              }
+
+              private static BufferedImage sprite(String[] rows, int color) {
+                  BufferedImage out = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
+                  for (int y = 0; y < Math.min(16, rows.length); y++) {
+                      for (int x = 0; x < Math.min(8, rows[y].length()); x++) {
+                          int pixel = switch (rows[y].charAt(x)) {
+                              case 'd' -> blend(0x0A0A10, color, 0.38f);
+                              case 'm' -> blend(0x0A0A10, color, 0.78f);
+                              case 'l' -> blend(color, 0xFFFFFF, 0.12f);
+                              case 'w' -> blend(color, 0xFFFFFF, 0.8f);
+                              case 'k' -> 0x14141C;
+                              case 'g' -> 0x3FA34D;
+                              default -> -1;
+                          };
+                          if (pixel < 0) continue;
+                          out.setRGB(x, y, 0xFF000000 | pixel);
+                          out.setRGB(15 - x, y, 0xFF000000 | pixel);
+                      }
+                  }
+                  return out;
+              }
+          }
+          EOF
+
+          cat > /tmp/patch16.py <<'PYEOF'
+          import json, pathlib, re, sys
+          ROOT = pathlib.Path('src/main/java/mixpacks')
+
+          def sub(name, old, new):
+              path = ROOT / name
+              text = path.read_text('utf-8')
+              pattern = r'\s+'.join(re.escape(t) for t in old.split())
+              text, n = re.subn(pattern, lambda m: new, text)
+              if n == 0:
+                  print('::error::Не найдено место в ' + name + ': ' + old[:80])
+                  sys.exit(1)
+              path.write_text(text, 'utf-8')
+
+          # Лук и трезубец убраны
+          sub('Library.java', 'list.addAll(Category.ALL);', '''for (Category cat : Category.ALL) {
+                      if (!cat.id().equals("bows") && !cat.id().equals("trident")) list.add(cat);
+                  }''')
+
+          # Встроенные скины
+          sub('Library.java', 'if (t != null) names.add(COLOR);',
+              'if (t != null) names.add(COLOR);\n names.addAll(Generated.options(category));')
+          sub('Library.java', 'if (t == null) return PackLibrary.collect(category, pack);',
+              '''if (Generated.is(pack.name())) return Generated.collect(category, pack.name());
+                  if (t == null) return PackLibrary.collect(category, pack);''')
+          sub('Library.java', 'private static synchronized Path tempFile(', 'static synchronized Path tempFile(')
+          sub('Library.java', 'private static Path text(', 'static Path text(')
+          sub('Extras.java', 'name.startsWith("#c:") || name.startsWith("#s:")',
+              'name.startsWith("#c:") || name.startsWith("#s:") || name.startsWith("#g:")')
+          sub('MixScreen.java', 'PackLibrary.Pack pack = name == null ? Library.VANILLA : Library.get(name);',
+              '''PackLibrary.Pack pack = name == null ? Library.VANILLA : Library.get(name);
+                  if (Generated.is(name)) pack = Generated.pack(category, name);''')
+          sub('MixScreen.java', 'else if (Extras.option(pack)) tooltip = title(pack);',
+              'else if (Extras.option(pack)) tooltip = title(pack)'
+              ' + (Generated.is(pack) ? "  (ПКМ: всем подходящим)" : "");')
+
+          # Подборки каталога
+          armor = '''fine-armoury drodis-arsenal fancy-gear armory-conglomery spryzeens-knight-armor
+              armor-reimagined armory-reforged artisans-armory armors-stuff mandalorian-armor life-series-armor
+              glowing-3d-armor indianbattles-durability-overlay showy-durability-plus-overlay'''
+          swords = '''blades-of-majestica davkas-fabulous-3d-swords alternate-3d-swords sharp-edged-swords
+              chi-oni-katana netherite-sword-plus klasic-romance swordpearl purpledefault daggers small-swords
+              short-pvp-swords shorter-pvp-swords pvp-short-swords faithful-32x-daggers mini-sword smoll-swords
+              kreklinokpackpvp zipp-cpvp creatorpack-ss'''
+          totems = '''teddy glowing-3d-totem animated-totem-of-undying totem-da-capoeira 3d-totem
+              totem-of-marlowww uno-reverse-card-totem watch-of-undying animated-axolotl-totem animated-cat-totem
+              hamster-of-undying evernight-totem-animation akame-resourse-pack totem-of-autism zickzack-v5
+              zickzack-v4-black-edition zickzack-v5-golden-ruby'''
+
+          def tab(title, slugs):
+              ids = json.dumps(slugs.split(), separators=(',', ':'))
+              return '{"' + title + '", ' + json.dumps('ids:' + ids) + '}'
+
+          C = 'CatalogScreen.java'
+          sub(C, '{"Мечи", "sword"}', tab('Мечи', swords))
+          sub(C, '{"Броня", "armor"}', tab('Броня', armor))
+          sub(C, '{"Тотемы", "totem"}', tab('Тотемы', totems))
+          sub(C, 'text == null ? API + "/projects?ids=" + encode(PICKS)',
+              'text == null || text.startsWith("ids:")'
+              ' ? API + "/projects?ids=" + encode(text == null ? PICKS : text.substring(4))')
+          PYEOF
+          python3 /tmp/patch16.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-1.6
+          path: build/libs/
