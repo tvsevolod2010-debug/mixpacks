@@ -1,3 +1,1488 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          J=/tmp/fixed/src/main/java/mixpacks
+          R=/tmp/fixed/src/main/resources
+          mkdir -p "$J/mixin" "$R"
+          find src -name '*.java' ! -name '*Mixin.java' -exec cp {} "$J/" \;
+          find src -name 'ResourceManagerMixin.java' -exec cp {} "$J/mixin/" \;
+          sed -i "s/version = '1.0.0'/version = '1.2.0'/" build.gradle
+
+          cat > "$R/fabric.mod.json" <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "mixpacks",
+            "version": "1.2.0",
+            "name": "MixPacks",
+            "environment": "client",
+            "entrypoints": { "client": ["mixpacks.MixPacksClient"] },
+            "mixins": ["mixpacks.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.16.9",
+              "minecraft": "1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > "$R/mixpacks.mixins.json" <<'EOF'
+          {
+            "required": true,
+            "package": "mixpacks.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["ResourceManagerMixin", "TalismanMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+
+          cat > "$J/mixin/TalismanMixin.java" <<'EOF'
+          package mixpacks.mixin;
+
+          import mixpacks.Library;
+          import net.minecraft.client.item.ItemModelManager;
+          import net.minecraft.item.ItemStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+
+          @Mixin(ItemModelManager.class)
+          public class TalismanMixin {
+              @ModifyVariable(
+                      method = "update(Lnet/minecraft/client/render/item/ItemRenderState;Lnet/minecraft/item/ItemStack;Lnet/minecraft/item/ModelTransformationMode;ZLnet/minecraft/world/World;Lnet/minecraft/entity/LivingEntity;I)V",
+                      at = @At("HEAD"), argsOnly = true)
+              private ItemStack mixpacks$talisman(ItemStack stack) {
+                  return Library.replaceModel(stack);
+              }
+          }
+          EOF
+
+          cat > "$J/Library.java" <<'EOF'
+          package mixpacks;
+
+          import java.awt.image.BufferedImage;
+          import java.io.IOException;
+          import java.io.StringReader;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.Optional;
+          import java.util.Properties;
+          import java.util.Set;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.regex.Pattern;
+          import javax.imageio.ImageIO;
+          import net.minecraft.component.DataComponentTypes;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.util.Identifier;
+
+          /** Категории и талисманы поверх PackLibrary. */
+          public final class Library {
+              public record Talisman(String id, String title, String stem, String alias, int color) {}
+
+              public static final String COLOR = "#color";
+              public static final PackLibrary.Pack VANILLA = new PackLibrary.Pack("", 0, Map.of());
+              private static final PackLibrary.Pack COLOR_PACK = new PackLibrary.Pack(COLOR, 0, Map.of());
+              private static final String TOTEM = "minecraft/textures/item/totem_of_undying.png";
+
+              public static final List<Talisman> TALISMANS = List.of(
+                      new Talisman("tal_krushitel", "Крушитель", "крушител", "krush", 0xFF3B30),
+                      new Talisman("tal_karatel", "Каратель", "карател", "karat", 0x9B35F0),
+                      new Talisman("tal_razdor", "Раздор", "раздор", "razdor", 0xFF9500),
+                      new Talisman("tal_tiran", "Тиран", "тиран", "tiran", 0x2F7BFF),
+                      new Talisman("tal_yarost", "Ярость", "ярост", "yarost", 0xFF4FA3),
+                      new Talisman("tal_vihr", "Вихрь", "вихр", "vihr", 0x35E0E0),
+                      new Talisman("tal_mrak", "Мрак", "мрак", "mrak", 0x5A6070),
+                      new Talisman("tal_demon", "Демон", "демон", "demon", 0x35C759));
+
+              public static final List<Category> CATEGORIES = categories();
+              private static final Map<String, Optional<Path>> FOUND = new ConcurrentHashMap<>();
+              private static volatile Set<String> active = Set.of();
+              private static Path temp;
+              private static int nextFile;
+
+              private Library() {}
+
+              private static List<Category> categories() {
+                  List<Category> list = new ArrayList<>();
+                  for (Talisman t : TALISMANS) {
+                      list.add(new Category(t.id(), t.title(), Pattern.compile("(?!)"), List.of()));
+                  }
+                  list.addAll(Category.ALL);
+                  return List.copyOf(list);
+              }
+
+              public static Talisman talisman(Category category) {
+                  for (Talisman t : TALISMANS) {
+                      if (t.id().equals(category.id())) return t;
+                  }
+                  return null;
+              }
+
+              public static void setActive(Set<String> ids) {
+                  active = Set.copyOf(ids);
+              }
+
+              /** Узнаёт талисман по названию предмета и подставляет его модель. */
+              public static ItemStack replaceModel(ItemStack stack) {
+                  if (active.isEmpty() || !stack.isOf(Items.TOTEM_OF_UNDYING)) return stack;
+                  String name = stack.getName().getString().toLowerCase(Locale.ROOT);
+                  for (Talisman t : TALISMANS) {
+                      if (!name.contains(t.stem())) continue;
+                      if (!active.contains(t.id())) return stack;
+                      ItemStack copy = stack.copy();
+                      copy.set(DataComponentTypes.ITEM_MODEL, Identifier.of("mixpacks", t.id()));
+                      return copy;
+                  }
+                  return stack;
+              }
+
+              public static PackLibrary.Pack get(String name) {
+                  return COLOR.equals(name) ? COLOR_PACK : PackLibrary.get(name);
+              }
+
+              public static List<String> available(Category category) {
+                  List<String> names = new ArrayList<>();
+                  Talisman t = talisman(category);
+                  if (t != null) names.add(COLOR);
+                  for (PackLibrary.Pack pack : PackLibrary.all()) {
+                      if (t != null ? image(t, pack) != null : PackLibrary.has(category, pack)) {
+                          names.add(pack.name());
+                      }
+                  }
+                  return names;
+              }
+
+              public static Map<String, Path> collect(Category category, PackLibrary.Pack pack) {
+                  Talisman t = talisman(category);
+                  if (t == null) return PackLibrary.collect(category, pack);
+                  Map<String, Path> files = new HashMap<>();
+                  try {
+                      Path png;
+                      if (COLOR.equals(pack.name())) {
+                          png = tempFile(".png");
+                          ImageIO.write(tint(t.color()), "png", png.toFile());
+                      } else {
+                          png = image(t, pack);
+                      }
+                      if (png == null) return files;
+                      String texture = "mixpacks/textures/item/" + t.id() + ".png";
+                      files.put(texture, png);
+                      Path meta = png.resolveSibling(png.getFileName() + ".mcmeta");
+                      if (Files.exists(meta)) files.put(texture + ".mcmeta", meta);
+                      files.put("mixpacks/items/" + t.id() + ".json", text(
+                              "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"mixpacks:item/" + t.id() + "\"}}"));
+                      files.put("mixpacks/models/item/" + t.id() + ".json", text(
+                              "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"mixpacks:item/"
+                                      + t.id() + "\"}}"));
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Талисман {}: {}", t.title(), e.toString());
+                      files.clear();
+                  }
+                  return files;
+              }
+
+              private static synchronized Path tempFile(String suffix) throws IOException {
+                  if (temp == null) {
+                      temp = Files.createTempDirectory("mixpacks");
+                      temp.toFile().deleteOnExit();
+                  }
+                  Path file = temp.resolve("f" + nextFile++ + suffix);
+                  file.toFile().deleteOnExit();
+                  return file;
+              }
+
+              private static Path text(String value) throws IOException {
+                  Path file = tempFile(".json");
+                  Files.writeString(file, value);
+                  return file;
+              }
+
+              private static BufferedImage tint(int color) {
+                  BufferedImage source = Previews.read(VANILLA, TOTEM);
+                  if (source == null) {
+                      source = new BufferedImage(16, 16, BufferedImage.TYPE_INT_ARGB);
+                      for (int px = 4; px < 12; px++) {
+                          for (int py = 1; py < 15; py++) source.setRGB(px, py, 0xFFC0C0C0);
+                      }
+                  }
+                  BufferedImage out = new BufferedImage(
+                          source.getWidth(), source.getHeight(), BufferedImage.TYPE_INT_ARGB);
+                  for (int px = 0; px < out.getWidth(); px++) {
+                      for (int py = 0; py < out.getHeight(); py++) {
+                          int p = source.getRGB(px, py);
+                          if (p >>> 24 == 0) continue;
+                          float light = ((p >> 16 & 255) + (p >> 8 & 255) + (p & 255)) / 765f;
+                          float k = Math.min(1f, 0.25f + light * 1.2f);
+                          float white = Math.max(0f, light - 0.65f);
+                          int argb = p & 0xFF000000;
+                          for (int shift = 16; shift >= 0; shift -= 8) {
+                              float v = (color >> shift & 255) * k;
+                              argb |= Math.min(255, Math.round(v + (255 - v) * white)) << shift;
+                          }
+                          out.setRGB(px, py, argb);
+                      }
+                  }
+                  return out;
+              }
+
+              private static Path image(Talisman t, PackLibrary.Pack pack) {
+                  String key = pack.name() + "|" + pack.modified() + "|" + t.id();
+                  return FOUND.computeIfAbsent(key, k -> Optional.ofNullable(find(t, pack))).orElse(null);
+              }
+
+              private static Path find(Talisman t, PackLibrary.Pack pack) {
+                  Map<String, Path> files = pack.files();
+                  // 1. Скины OptiFine CIT, привязанные к названию талисмана
+                  for (Map.Entry<String, Path> e : files.entrySet()) {
+                      String key = e.getKey();
+                      if (!key.contains("/cit/") || !key.endsWith(".properties")) continue;
+                      try {
+                          Properties p = new Properties();
+                          p.load(new StringReader(new String(
+                                  Files.readAllBytes(e.getValue()), StandardCharsets.UTF_8)));
+                          boolean match = p.values().stream().anyMatch(
+                                  v -> v.toString().toLowerCase(Locale.ROOT).contains(t.stem()));
+                          if (!match) continue;
+                          String dir = key.substring(0, key.lastIndexOf('/') + 1);
+                          String own = key.substring(dir.length(), key.length() - ".properties".length());
+                          String tex = p.getProperty("texture", own).trim();
+                          if (tex.startsWith("./")) tex = tex.substring(2);
+                          if (tex.endsWith(".png")) tex = tex.substring(0, tex.length() - 4);
+                          for (String option : List.of(dir + tex, "minecraft/" + tex,
+                                  "minecraft/textures/" + tex, "minecraft/optifine/cit/" + tex)) {
+                              Path found = files.get(option + ".png");
+                              if (found != null) return found;
+                          }
+                      } catch (Exception ignored) {
+                          // повреждённый файл пропускаем
+                      }
+                  }
+                  // 2. Картинка с именем талисмана
+                  for (Map.Entry<String, Path> e : files.entrySet()) {
+                      String key = e.getKey().toLowerCase(Locale.ROOT);
+                      if (key.endsWith(".png") && key.contains(t.alias())
+                              && (key.contains("totem") || key.contains("tal") || key.contains("/cit/"))) {
+                          return e.getValue();
+                      }
+                  }
+                  // 3. Обычный тотем этого пака
+                  return files.get(TOTEM);
+              }
+          }
+          EOF
+
+          cat > "$J/Previews.java" <<'EOF'
+          package mixpacks;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import java.awt.Color;
+          import java.awt.Font;
+          import java.awt.Graphics2D;
+          import java.awt.RenderingHints;
+          import java.awt.image.BufferedImage;
+          import java.io.ByteArrayInputStream;
+          import java.io.InputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+          import javax.imageio.ImageIO;
+          import net.minecraft.client.MinecraftClient;
+
+          /** Собирает картинки для карточек. */
+          public final class Previews {
+              private static final String SAMPLE = "Привет Fun 123";
+
+              private record Glyph(BufferedImage image, int x, int y, int w, int h,
+                                   float height, float ascent, Font font) {}
+
+              private Previews() {}
+
+              private static byte[] bytes(PackLibrary.Pack pack, String key) {
+                  try {
+                      Path path = pack.files().get(key);
+                      if (path != null) return Files.readAllBytes(path);
+                      try (InputStream in = MinecraftClient.class.getResourceAsStream("/assets/" + key)) {
+                          return in == null ? null : in.readAllBytes();
+                      }
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private static BufferedImage decode(byte[] data) {
+                  if (data == null) return null;
+                  try {
+                      return ImageIO.read(new ByteArrayInputStream(data));
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              /** Из пака, а если там нет, из самой игры. */
+              public static BufferedImage read(PackLibrary.Pack pack, String key) {
+                  return decode(bytes(pack, key));
+              }
+
+              private static BufferedImage frame(BufferedImage img) {
+                  if (img == null) return null;
+                  int w = img.getWidth(), h = img.getHeight();
+                  return h > w && h % w == 0 ? img.getSubimage(0, 0, w, w) : img;
+              }
+
+              public static BufferedImage make(Category cat, PackLibrary.Pack pack) {
+                  boolean vanilla = pack.name().isEmpty();
+                  BufferedImage result = null;
+                  if (Library.talisman(cat) != null) {
+                      if (vanilla) return frame(read(pack, "minecraft/textures/item/totem_of_undying.png"));
+                  } else if (cat.id().startsWith("armor_")) {
+                      result = armor(pack, cat.id().substring(6), vanilla);
+                  } else if (cat.id().equals("fonts")) {
+                      result = font(pack);
+                  } else if (cat.id().equals("hud")) {
+                      result = row(pack, vanilla, "gui/sprites/hud/heart/full",
+                              "gui/sprites/hud/armor_full", "gui/sprites/hud/food_full");
+                  } else if (cat.id().equals("particles")) {
+                      result = row(pack, vanilla, "particle/critical_hit",
+                              "particle/heart", "particle/enchanted_hit");
+                  }
+                  if (result != null) return result;
+                  for (String icon : cat.icons()) {
+                      String key = "minecraft/" + icon;
+                      if (vanilla || pack.files().containsKey(key)) {
+                          result = frame(read(pack, key));
+                          if (result != null) return result;
+                      }
+                  }
+                  if (vanilla) return null;
+                  Map<String, Path> files = Library.collect(cat, pack);
+                  for (String key : files.keySet().stream().filter(k -> k.endsWith(".png")).sorted().toList()) {
+                      try {
+                          result = frame(decode(Files.readAllBytes(files.get(key))));
+                          if (result != null) return result;
+                      } catch (Exception ignored) {
+                          // пробуем следующую
+                      }
+                  }
+                  return null;
+              }
+
+              private static BufferedImage row(PackLibrary.Pack pack, boolean vanilla, String... names) {
+                  BufferedImage out = new BufferedImage(104, 32, BufferedImage.TYPE_INT_ARGB);
+                  Graphics2D g = out.createGraphics();
+                  int found = 0;
+                  for (int i = 0; i < names.length; i++) {
+                      String key = "minecraft/textures/" + names[i] + ".png";
+                      if (!vanilla && !pack.files().containsKey(key)) continue;
+                      BufferedImage img = frame(read(pack, key));
+                      if (img == null) continue;
+                      g.drawImage(img, i * 36, 0, 32, 32, null);
+                      found++;
+                  }
+                  g.dispose();
+                  return found == 0 ? null : out;
+              }
+
+              // ---------- Броня, вид спереди: 16x32 ----------
+
+              private static BufferedImage armor(PackLibrary.Pack pack, String material, boolean vanilla) {
+                  String base = "minecraft/textures/entity/equipment/";
+                  String topKey = base + "humanoid/" + material + ".png";
+                  String legKey = base + "humanoid_leggings/" + material + ".png";
+                  if (!vanilla && !pack.files().containsKey(topKey) && !pack.files().containsKey(legKey)) return null;
+                  BufferedImage top = read(pack, topKey), legs = read(pack, legKey);
+                  if (top == null && legs == null) return null;
+                  int k = Math.max(1, Math.max(top == null ? 0 : top.getWidth(),
+                          legs == null ? 0 : legs.getWidth()) / 64);
+                  BufferedImage out = new BufferedImage(16 * k, 32 * k, BufferedImage.TYPE_INT_ARGB);
+                  Graphics2D g = out.createGraphics();
+                  if (legs != null) {
+                      part(g, legs, k, 4, 20, 4, 12, 4, 20, false);
+                      part(g, legs, k, 4, 20, 4, 12, 8, 20, true);
+                      part(g, legs, k, 20, 20, 8, 12, 4, 8, false);
+                  }
+                  if (top != null) {
+                      part(g, top, k, 4, 20, 4, 12, 4, 20, false);
+                      part(g, top, k, 4, 20, 4, 12, 8, 20, true);
+                      part(g, top, k, 20, 20, 8, 12, 4, 8, false);
+                      part(g, top, k, 44, 20, 4, 12, 0, 8, false);
+                      part(g, top, k, 44, 20, 4, 12, 12, 8, true);
+                      part(g, top, k, 8, 8, 8, 8, 4, 0, false);
+                      part(g, top, k, 40, 8, 8, 8, 4, 0, false);
+                  }
+                  g.dispose();
+                  return out;
+              }
+
+              private static void part(Graphics2D g, BufferedImage img, int k,
+                                       int u, int v, int w, int h, int x, int y, boolean mirror) {
+                  float s = img.getWidth() / 64f;
+                  int u1 = Math.round(u * s), u2 = Math.round((u + w) * s);
+                  g.drawImage(img, x * k, y * k, (x + w) * k, (y + h) * k,
+                          mirror ? u2 : u1, Math.round(v * s),
+                          mirror ? u1 : u2, Math.round((v + h) * s), null);
+              }
+
+              // ---------- Шрифты ----------
+
+              private static BufferedImage font(PackLibrary.Pack pack) {
+                  Map<Integer, Glyph> glyphs = new HashMap<>();
+                  load(pack, "minecraft/font/default.json", glyphs, new HashSet<>());
+                  if (glyphs.isEmpty()) ascii(pack, glyphs);
+                  if (glyphs.isEmpty()) return null;
+                  int px = 3;
+                  BufferedImage out = new BufferedImage(900, 16 * px, BufferedImage.TYPE_INT_ARGB);
+                  Graphics2D g = out.createGraphics();
+                  g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+                  g.setColor(Color.WHITE);
+                  float x = px;
+                  for (int cp : SAMPLE.codePoints().toArray()) {
+                      Glyph glyph = glyphs.get(cp);
+                      if (cp == ' ' || glyph == null) {
+                          x += 4 * px;
+                          continue;
+                      }
+                      if (glyph.font() != null) {
+                          String s = Character.toString(cp);
+                          g.setFont(glyph.font());
+                          g.drawString(s, x, 11f * px);
+                          x += (float) glyph.font().getStringBounds(s, g.getFontRenderContext()).getWidth();
+                          continue;
+                      }
+                      float scale = glyph.height() / glyph.h() * px;
+                      int used = usedWidth(glyph);
+                      int dx = Math.round(x), dy = Math.round((11 - glyph.ascent()) * px);
+                      g.drawImage(glyph.image(), dx, dy,
+                              dx + Math.max(1, Math.round(used * scale)), dy + Math.round(glyph.h() * scale),
+                              glyph.x(), glyph.y(), glyph.x() + used, glyph.y() + glyph.h(), null);
+                      x += used * scale + px;
+                  }
+                  g.dispose();
+                  return out.getSubimage(0, 0, Math.max(1, Math.min(900, Math.round(x) + px)), 16 * px);
+              }
+
+              private static int usedWidth(Glyph g) {
+                  for (int x = g.w() - 1; x >= 0; x--) {
+                      for (int y = 0; y < g.h(); y++) {
+                          if (g.image().getRGB(g.x() + x, g.y() + y) >>> 24 != 0) return x + 1;
+                      }
+                  }
+                  return Math.max(1, g.w() / 2);
+              }
+
+              private static void load(PackLibrary.Pack pack, String key, Map<Integer, Glyph> out, Set<String> seen) {
+                  if (!seen.add(key)) return;
+                  if (pack.files().containsKey(key)) parse(pack, bytes(pack, key), out, seen);
+                  parse(pack, bytes(Library.VANILLA, key), out, seen);
+              }
+
+              private static String path(String id, String folder) {
+                  int colon = id.indexOf(':');
+                  return (colon > 0 ? id.substring(0, colon) : "minecraft") + folder + id.substring(colon + 1);
+              }
+
+              private static void parse(PackLibrary.Pack pack, byte[] data, Map<Integer, Glyph> out, Set<String> seen) {
+                  if (data == null) return;
+                  try {
+                      JsonObject json = JsonParser.parseString(
+                              new String(data, StandardCharsets.UTF_8)).getAsJsonObject();
+                      for (JsonElement el : json.getAsJsonArray("providers")) {
+                          try {
+                              provider(pack, el.getAsJsonObject(), out, seen);
+                          } catch (Exception ignored) {
+                              // один сломанный источник не мешает остальным
+                          }
+                      }
+                  } catch (Exception ignored) {
+                      // повреждённый json
+                  }
+              }
+
+              private static void provider(PackLibrary.Pack pack, JsonObject p,
+                                           Map<Integer, Glyph> out, Set<String> seen) throws Exception {
+                  if (p.has("filter") && p.getAsJsonObject("filter").has("uniform")
+                          && p.getAsJsonObject("filter").get("uniform").getAsBoolean()) return;
+                  String type = p.get("type").getAsString().replace("minecraft:", "");
+                  if (type.equals("reference")) {
+                      load(pack, path(p.get("id").getAsString(), "/font/") + ".json", out, seen);
+                  } else if (type.equals("bitmap")) {
+                      BufferedImage img = read(pack, path(p.get("file").getAsString(), "/textures/"));
+                      if (img == null) return;
+                      JsonArray rows = p.getAsJsonArray("chars");
+                      float height = p.has("height") ? p.get("height").getAsFloat() : 8;
+                      float ascent = p.get("ascent").getAsFloat();
+                      int h = img.getHeight() / rows.size();
+                      for (int r = 0; r < rows.size(); r++) {
+                          int[] row = rows.get(r).getAsString().codePoints().toArray();
+                          int w = img.getWidth() / row.length;
+                          for (int i = 0; i < row.length; i++) {
+                              if (SAMPLE.indexOf(row[i]) >= 0) {
+                                  out.putIfAbsent(row[i], new Glyph(img, i * w, r * h, w, h, height, ascent, null));
+                              }
+                          }
+                      }
+                  } else if (type.equals("ttf")) {
+                      byte[] data = bytes(pack, path(p.get("file").getAsString(), "/font/"));
+                      if (data == null) return;
+                      float size = p.has("size") ? p.get("size").getAsFloat() : 11;
+                      Font font = Font.createFont(Font.TRUETYPE_FONT, new ByteArrayInputStream(data))
+                              .deriveFont(size * 3);
+                      for (int cp : SAMPLE.codePoints().toArray()) {
+                          if (font.canDisplay(cp)) {
+                              out.putIfAbsent(cp, new Glyph(null, 0, 0, 0, 0, 0, 0, font));
+                          }
+                      }
+                  }
+              }
+
+              private static void ascii(PackLibrary.Pack pack, Map<Integer, Glyph> out) {
+                  BufferedImage img = read(pack, "minecraft/textures/font/ascii.png");
+                  if (img == null) return;
+                  int w = img.getWidth() / 16, h = img.getHeight() / 16;
+                  for (int cp = 33; cp < 127; cp++) {
+                      out.put(cp, new Glyph(img, cp % 16 * w, cp / 16 * h, w, h, 8, 7, null));
+                  }
+              }
+          }
+          EOF
+
+          cat > "$J/MixConfig.java" <<'EOF'
+          package mixpacks;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import com.google.gson.reflect.TypeToken;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.resource.ResourcePack;
+
+          public final class MixConfig {
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              private static final Path FILE =
+                      FabricLoader.getInstance().getConfigDir().resolve("mixpacks.json");
+              private static Map<String, String> selected;
+
+              private MixConfig() {}
+
+              public static synchronized Map<String, String> get() {
+                  if (selected == null) {
+                      selected = new HashMap<>();
+                      if (Files.exists(FILE)) {
+                          try {
+                              Map<String, String> loaded = GSON.fromJson(Files.readString(FILE),
+                                      new TypeToken<Map<String, String>>() {}.getType());
+                              if (loaded != null) selected.putAll(loaded);
+                          } catch (Exception e) {
+                              MixPacksClient.LOG.error("Не удалось прочитать настройки", e);
+                          }
+                      }
+                      // При первом запуске включаем цвета всех талисманов
+                      if (selected.putIfAbsent("_talismans", "1") == null) {
+                          for (Library.Talisman t : Library.TALISMANS) {
+                              selected.putIfAbsent(t.id(), Library.COLOR);
+                          }
+                      }
+                  }
+                  return new HashMap<>(selected);
+              }
+
+              public static synchronized void save(Map<String, String> value) {
+                  selected = new HashMap<>(value);
+                  try {
+                      Files.createDirectories(FILE.getParent());
+                      Files.writeString(FILE, GSON.toJson(selected));
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.error("Не удалось сохранить настройки", e);
+                  }
+              }
+
+              public static List<ResourcePack> buildPacks() {
+                  List<ResourcePack> result = new ArrayList<>();
+                  Set<String> talismans = new HashSet<>();
+                  try {
+                      PackLibrary.scan();
+                      Map<String, String> choice = get();
+                      for (Category category : Library.CATEGORIES) {
+                          String name = choice.get(category.id());
+                          PackLibrary.Pack pack = name == null ? null : Library.get(name);
+                          if (pack == null) continue;
+                          Map<String, Path> files = Library.collect(category, pack);
+                          if (files.isEmpty()) continue;
+                          result.add(new MixPack(category.id(), files));
+                          if (Library.talisman(category) != null) talismans.add(category.id());
+                      }
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.error("Не удалось собрать паки", e);
+                  }
+                  Library.setActive(talismans);
+                  return result;
+              }
+          }
+          EOF
+
+          cat > "$J/CatalogScreen.java" <<'EOF'
+          package mixpacks;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import java.io.InputStream;
+          import java.net.URI;
+          import java.net.URLEncoder;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+          import java.time.Duration;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.concurrent.CompletableFuture;
+          import java.util.concurrent.ConcurrentHashMap;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+
+          /** Поиск и скачивание ресурспаков с Modrinth. */
+          public class CatalogScreen extends Screen {
+              private record Entry(String slug, String title, String description, int downloads) {}
+
+              private static final String API = "https://api.modrinth.com/v2";
+              private static final String[][] TABS = {
+                      {"Подборка", null}, {"PvP", "pvp"}, {"FunTime", "funtime"}, {"Мечи", "sword"},
+                      {"Броня", "armor"}, {"Тотемы", "totem"}, {"Шрифты", "font"}, {"Огонь", "low fire"},
+                      {"Небо", "sky"}, {"Частицы", "particles"}, {"Меню", "dark gui"}};
+              private static final String PICKS = "[\"fluorite-pvp\",\"clean-pvp-pack\",\"criticalpvp-allinone\","
+                      + "\"critical-pvp\",\"pvp-fundamentals\",\"short-swords-pack\",\"kingez341yt\","
+                      + "\"rainbow-tals-funtime\"]";
+              private static final int ROW = 30;
+              private static final HttpClient HTTP = HttpClient.newBuilder()
+                      .followRedirects(HttpClient.Redirect.NORMAL)
+                      .connectTimeout(Duration.ofSeconds(10)).build();
+
+              private final Screen parent;
+              private final int accent;
+              private final Map<String, String> states = new ConcurrentHashMap<>();
+              private List<Entry> entries = new ArrayList<>();
+              private TextFieldWidget search;
+              private String query = "", status = "";
+              private int tab, scroll, request, x, y, w, h;
+              private boolean started;
+
+              public CatalogScreen(Screen parent, int accent) {
+                  super(Text.literal("Каталог"));
+                  this.parent = parent;
+                  this.accent = accent;
+              }
+
+              @Override
+              protected void init() {
+                  w = Math.min(width - 16, 520);
+                  h = Math.min(height - 16, 320);
+                  x = (width - w) / 2;
+                  y = (height - h) / 2;
+                  search = new TextFieldWidget(textRenderer, x + w - 190, y + 6, 120, 14, Text.literal("Поиск"));
+                  search.setMaxLength(50);
+                  search.setPlaceholder(Text.literal("Поиск + Enter"));
+                  search.setText(query);
+                  search.setChangedListener(value -> query = value);
+                  addSelectableChild(search);
+                  if (!started) {
+                      started = true;
+                      load(null);
+                  }
+              }
+
+              private static HttpRequest request(String url) {
+                  return HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(60))
+                          .header("User-Agent", "MixPacks/1.2.0 (Minecraft Fabric mod)").build();
+              }
+
+              private static String encode(String value) {
+                  return URLEncoder.encode(value, StandardCharsets.UTF_8);
+              }
+
+              private static String getText(String url) throws Exception {
+                  HttpResponse<String> r = HTTP.send(request(url), HttpResponse.BodyHandlers.ofString());
+                  if (r.statusCode() != 200) throw new IllegalStateException("код " + r.statusCode());
+                  return r.body();
+              }
+
+              private void load(String text) {
+                  int id = ++request;
+                  scroll = 0;
+                  entries = new ArrayList<>();
+                  status = "Загрузка...";
+                  String url = text == null ? API + "/projects?ids=" + encode(PICKS)
+                          : API + "/search?limit=60&index=relevance&query=" + encode(text) + "&facets="
+                          + encode("[[\"project_type:resourcepack\"],[\"versions:1.21.4\"]]");
+                  CompletableFuture.runAsync(() -> {
+                      List<Entry> list = new ArrayList<>();
+                      String result = "";
+                      try {
+                          JsonElement json = JsonParser.parseString(getText(url));
+                          JsonArray hits = json.isJsonArray() ? json.getAsJsonArray()
+                                  : json.getAsJsonObject().getAsJsonArray("hits");
+                          for (JsonElement el : hits) {
+                              JsonObject o = el.getAsJsonObject();
+                              list.add(new Entry(o.get("slug").getAsString(), o.get("title").getAsString(),
+                                      o.get("description").getAsString(), o.get("downloads").getAsInt()));
+                          }
+                          if (list.isEmpty()) result = "Ничего не найдено";
+                      } catch (Exception e) {
+                          MixPacksClient.LOG.warn("Каталог: {}", e.toString());
+                          result = "Modrinth недоступен, попробуйте позже";
+                      }
+                      String finalStatus = result;
+                      MinecraftClient.getInstance().execute(() -> {
+                          if (id != request) return;
+                          entries = list;
+                          status = finalStatus;
+                      });
+                  });
+              }
+
+              private void download(Entry entry) {
+                  String state = states.get(entry.slug());
+                  if ("Качаю...".equals(state) || "Готово".equals(state)) return;
+                  states.put(entry.slug(), "Качаю...");
+                  CompletableFuture.runAsync(() -> {
+                      Path part = null;
+                      try {
+                          JsonArray versions = JsonParser.parseString(getText(API + "/project/"
+                                  + encode(entry.slug()) + "/version?game_versions="
+                                  + encode("[\"1.21.4\"]"))).getAsJsonArray();
+                          if (versions.isEmpty()) {
+                              states.put(entry.slug(), "Нет 1.21.4");
+                              return;
+                          }
+                          JsonArray files = versions.get(0).getAsJsonObject().getAsJsonArray("files");
+                          JsonObject file = files.get(0).getAsJsonObject();
+                          for (JsonElement el : files) {
+                              if (el.getAsJsonObject().get("primary").getAsBoolean()) file = el.getAsJsonObject();
+                          }
+                          String url = file.get("url").getAsString();
+                          String name = file.get("filename").getAsString().replaceAll("[\\\\/:*?\"<>|]", "_");
+                          if (!url.startsWith("https://cdn.modrinth.com/")
+                                  || !name.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+                              states.put(entry.slug(), "Не .zip");
+                              return;
+                          }
+                          Path folder = PackLibrary.folder();
+                          Files.createDirectories(folder);
+                          Path target = folder.resolve(name);
+                          if (!Files.exists(target)) {
+                              part = Files.createTempFile("mixpacks", ".part");
+                              HttpResponse<InputStream> r = HTTP.send(
+                                      request(url), HttpResponse.BodyHandlers.ofInputStream());
+                              try (InputStream in = r.body()) {
+                                  if (r.statusCode() != 200) throw new IllegalStateException("код " + r.statusCode());
+                                  Files.copy(in, part, StandardCopyOption.REPLACE_EXISTING);
+                              }
+                              Files.move(part, target);
+                          }
+                          states.put(entry.slug(), "Готово");
+                      } catch (Exception e) {
+                          MixPacksClient.LOG.warn("Скачивание {}: {}", entry.slug(), e.toString());
+                          states.put(entry.slug(), "Ошибка");
+                      } finally {
+                          try {
+                              if (part != null) Files.deleteIfExists(part);
+                          } catch (Exception ignored) {
+                              // временный файл
+                          }
+                      }
+                  });
+              }
+
+              private int top() { return y + 28; }
+              private int bottom() { return y + h - 8; }
+
+              private String shorten(String s, int max) {
+                  return textRenderer.getWidth(s) <= max ? s
+                          : textRenderer.trimToWidth(s, Math.max(0, max - 8)) + "...";
+              }
+
+              @Override
+              public void render(DrawContext c, int mx, int my, float delta) {
+                  super.render(c, mx, my, delta);
+                  MixScreen.box(c, x, y, w, h, 0xE01B1E28);
+                  c.drawTextWithShadow(textRenderer, "Каталог Modrinth", x + 10, y + 10, 0xFFFFFFFF);
+                  search.render(c, mx, my, delta);
+                  MixScreen.box(c, x + w - 64, y + 5, 56, 16, accent);
+                  c.drawCenteredTextWithShadow(textRenderer, "Назад", x + w - 36, y + 9, 0xFFFFFFFF);
+
+                  for (int i = 0; i < TABS.length; i++) {
+                      int ty = top() + i * 17;
+                      boolean hover = MixScreen.in(mx, my, x + 8, ty, 74, 15);
+                      if (i == tab || hover) MixScreen.box(c, x + 8, ty, 74, 15, i == tab ? accent : 0x38FFFFFF);
+                      c.drawTextWithShadow(textRenderer, TABS[i][0], x + 13, ty + 4, 0xFFFFFFFF);
+                  }
+
+                  int lx = x + 90, lw = w - 98;
+                  c.enableScissor(lx, top(), lx + lw, bottom());
+                  for (int i = 0; i < entries.size(); i++) {
+                      Entry e = entries.get(i);
+                      int ry = top() + i * ROW - scroll;
+                      if (ry + ROW < top() || ry > bottom()) continue;
+                      MixScreen.box(c, lx, ry, lw, ROW - 3, 0x28FFFFFF);
+                      c.drawTextWithShadow(textRenderer,
+                              shorten(e.title() + "  (" + e.downloads() + " скач.)", lw - 84), lx + 6, ry + 4, 0xFFFFFFFF);
+                      c.drawTextWithShadow(textRenderer, shorten(e.description(), lw - 84), lx + 6, ry + 15, 0xFFB0B4C0);
+                      boolean hover = my >= top() && my < bottom()
+                              && MixScreen.in(mx, my, lx + lw - 72, ry + 5, 66, 16);
+                      MixScreen.box(c, lx + lw - 72, ry + 5, 66, 16, hover ? 0x80FFFFFF : accent);
+                      c.drawCenteredTextWithShadow(textRenderer, states.getOrDefault(e.slug(), "Скачать"),
+                              lx + lw - 39, ry + 9, 0xFFFFFFFF);
+                  }
+                  c.disableScissor();
+                  if (!status.isEmpty()) {
+                      c.drawCenteredTextWithShadow(textRenderer, status, lx + lw / 2, y + h / 2, 0xFFB0B4C0);
+                  }
+              }
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int button) {
+                  if (super.mouseClicked(mx, my, button)) return true;
+                  setFocused(null);
+                  if (button != 0) return false;
+                  if (MixScreen.in(mx, my, x + w - 64, y + 5, 56, 16)) {
+                      close();
+                      return true;
+                  }
+                  if (my < top() || my >= bottom()) return false;
+                  for (int i = 0; i < TABS.length; i++) {
+                      if (MixScreen.in(mx, my, x + 8, top() + i * 17, 74, 15)) {
+                          tab = i;
+                          load(TABS[i][1]);
+                          return true;
+                      }
+                  }
+                  for (int i = 0; i < entries.size(); i++) {
+                      if (MixScreen.in(mx, my, x + w - 80, top() + i * ROW - scroll + 5, 66, 16)) {
+                          download(entries.get(i));
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              @Override
+              public boolean keyPressed(int key, int scan, int modifiers) {
+                  if ((key == 257 || key == 335) && search.isFocused() && !query.isBlank()) {
+                      tab = -1;
+                      load(query.trim());
+                      return true;
+                  }
+                  return super.keyPressed(key, scan, modifiers);
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double dx, double dy) {
+                  int max = Math.max(0, entries.size() * ROW - (bottom() - top()));
+                  scroll = Math.max(0, Math.min(max, scroll - (int) (dy * ROW)));
+                  return true;
+              }
+
+              @Override
+              public void close() {
+                  MinecraftClient.getInstance().setScreen(parent);
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+          }
+          EOF
+
+          cat > "$J/MixScreen.java" <<'EOF'
+          package mixpacks;
+
+          import java.awt.image.BufferedImage;
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.Objects;
+          import java.util.Random;
+          import java.util.function.Consumer;
+          import javax.imageio.ImageIO;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.screen.ingame.InventoryScreen;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.client.render.RenderLayer;
+          import net.minecraft.client.texture.NativeImage;
+          import net.minecraft.client.texture.NativeImageBackedTexture;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.Util;
+
+          public class MixScreen extends Screen {
+              private record Icon(Identifier id, int w, int h) {}
+
+              private static final int PANEL = 0xD81B1E28, CARD = 0x38FFFFFF;
+              private static final int WHITE = 0xFFFFFFFF, GRAY = 0xFFB0B4C0;
+              private static final int CELL_H = 58, ROW = 14;
+              private static final int[] THEMES = {
+                      0xFF3D7BE0, 0xFF8A4FE0, 0xFFD9467F, 0xFFD9682B, 0xFF1F9E94, 0xFF6B7280};
+              private static final Random RANDOM = new Random();
+              private static int nextIcon;
+
+              private final Map<String, String> choice = MixConfig.get();
+              private final Map<String, Icon> icons = new HashMap<>();
+              private final Map<String, Float> glow = new HashMap<>();
+              private final Map<String, List<String>> available = new HashMap<>();
+              private final List<String> options = new ArrayList<>();
+
+              private Category category = Library.CATEGORIES.get(0);
+              private TextFieldWidget search;
+              private String query = "", message = "";
+              private int x, y, w, h, gridX, gridW, sideX, cellW, columns, scrollTarget, menuTarget;
+              private float scroll, menuScroll, step;
+              private long lastFrame, iconBudget, messageUntil;
+
+              public MixScreen() {
+                  super(Text.literal("MixPacks"));
+              }
+
+              @Override
+              protected void init() {
+                  w = Math.min(width - 16, 580);
+                  h = Math.min(height - 16, 330);
+                  x = (width - w) / 2;
+                  y = (height - h) / 2;
+                  gridX = x + 108;
+                  sideX = x + w - 104;
+                  gridW = sideX - gridX - 12;
+                  search = new TextFieldWidget(textRenderer, gridX + gridW - 90, y + 5, 90, 14, Text.literal("Поиск"));
+                  search.setMaxLength(40);
+                  search.setPlaceholder(Text.literal("Поиск..."));
+                  search.setText(query);
+                  search.setChangedListener(value -> {
+                      query = value;
+                      scrollTarget = 0;
+                      filter();
+                  });
+                  addSelectableChild(search);
+                  rescan();
+              }
+
+              private void rescan() {
+                  PackLibrary.scan();
+                  available.clear();
+                  for (Category cat : Library.CATEGORIES) available.put(cat.id(), Library.available(cat));
+                  filter();
+              }
+
+              private void filter() {
+                  boolean wide = category.id().equals("fonts") || category.id().equals("inventory");
+                  cellW = wide ? Math.min(126, gridW) : 62;
+                  columns = Math.max(1, gridW / cellW);
+                  String q = query.trim().toLowerCase(Locale.ROOT);
+                  options.clear();
+                  options.add(null);
+                  for (String name : available.getOrDefault(category.id(), List.of())) {
+                      if (title(name).toLowerCase(Locale.ROOT).contains(q)) options.add(name);
+                  }
+                  scrollTarget = clamp(scrollTarget, maxScroll());
+              }
+
+              // ---------- Настройки ----------
+
+              private int theme() {
+                  try {
+                      return Math.floorMod(Integer.parseInt(choice.getOrDefault("_theme", "0")), THEMES.length);
+                  } catch (NumberFormatException e) {
+                      return 0;
+                  }
+              }
+
+              private int accent() {
+                  return THEMES[theme()];
+              }
+
+              private void saveMeta(Consumer<Map<String, String>> edit) {
+                  Map<String, String> saved = MixConfig.get();
+                  edit.accept(saved);
+                  edit.accept(choice);
+                  MixConfig.save(saved);
+              }
+
+              private void clearChoice() {
+                  choice.keySet().removeIf(key -> !key.startsWith("_"));
+              }
+
+              private boolean hasPreset(int n) {
+                  return choice.containsKey("_p" + n + ":_used");
+              }
+
+              private void savePreset(int n) {
+                  String prefix = "_p" + n + ":";
+                  Map<String, String> preset = new HashMap<>();
+                  preset.put(prefix + "_used", "1");
+                  choice.forEach((key, value) -> {
+                      if (!key.startsWith("_")) preset.put(prefix + key, value);
+                  });
+                  saveMeta(map -> {
+                      map.keySet().removeIf(key -> key.startsWith(prefix));
+                      map.putAll(preset);
+                  });
+                  say("Набор " + n + " сохранён");
+              }
+
+              private void loadPreset(int n) {
+                  if (!hasPreset(n)) {
+                      say("Набор " + n + " пуст. Сохранить: правый клик");
+                      return;
+                  }
+                  String prefix = "_p" + n + ":";
+                  Map<String, String> loaded = new HashMap<>();
+                  choice.forEach((key, value) -> {
+                      if (key.startsWith(prefix) && !key.equals(prefix + "_used")) {
+                          loaded.put(key.substring(prefix.length()), value);
+                      }
+                  });
+                  clearChoice();
+                  choice.putAll(loaded);
+                  say("Набор " + n + " загружен");
+              }
+
+              private void randomMix() {
+                  clearChoice();
+                  for (Category cat : Library.CATEGORIES) {
+                      List<String> names = available.getOrDefault(cat.id(), List.of());
+                      if (!names.isEmpty()) choice.put(cat.id(), names.get(RANDOM.nextInt(names.size())));
+                  }
+                  say("Случайный микс готов");
+              }
+
+              private void applyEverywhere(String pack) {
+                  int count = 0;
+                  for (Category cat : Library.CATEGORIES) {
+                      if (available.getOrDefault(cat.id(), List.of()).contains(pack)) {
+                          choice.put(cat.id(), pack);
+                          count++;
+                      }
+                  }
+                  say("Выбрано в категориях: " + count);
+              }
+
+              private void finish() {
+                  boolean changed = !choice.equals(MixConfig.get());
+                  if (changed) MixConfig.save(choice);
+                  close();
+                  if (changed && client != null) client.reloadResources();
+              }
+
+              private void say(String text) {
+                  message = text;
+                  messageUntil = Util.getMeasuringTimeMs() + 2500;
+              }
+
+              // ---------- Рисование ----------
+
+              private int top() { return y + 24; }
+              private int bottom() { return y + h - 6; }
+
+              private int maxScroll() {
+                  int rows = (options.size() + columns - 1) / columns;
+                  return Math.max(0, rows * CELL_H - (bottom() - top()));
+              }
+
+              private int maxMenu() {
+                  return Math.max(0, Library.CATEGORIES.size() * ROW - (bottom() - top()));
+              }
+
+              private static int clamp(int value, int max) {
+                  return Math.max(0, Math.min(max, value));
+              }
+
+              static boolean in(double mx, double my, int x, int y, int w, int h) {
+                  return mx >= x && mx < x + w && my >= y && my < y + h;
+              }
+
+              private static int alpha(int color, float a) {
+                  return (Math.round(255 * Math.max(0f, Math.min(1f, a))) << 24) | (color & 0xFFFFFF);
+              }
+
+              static void box(DrawContext c, int x, int y, int w, int h, int color) {
+                  c.fill(x + 2, y, x + w - 2, y + 1, color);
+                  c.fill(x + 1, y + 1, x + w - 1, y + 2, color);
+                  c.fill(x, y + 2, x + w, y + h - 2, color);
+                  c.fill(x + 1, y + h - 2, x + w - 1, y + h - 1, color);
+                  c.fill(x + 2, y + h - 1, x + w - 2, y + h, color);
+              }
+
+              private float animate(String key, boolean on) {
+                  float value = glow.getOrDefault(key, 0f);
+                  value += ((on ? 1f : 0f) - value) * step;
+                  glow.put(key, value);
+                  return value;
+              }
+
+              private String shorten(String s, int max) {
+                  if (textRenderer.getWidth(s) <= max) return s;
+                  return textRenderer.trimToWidth(s, Math.max(0, max - textRenderer.getWidth("..."))) + "...";
+              }
+
+              private static String title(String pack) {
+                  if (pack == null) return "Стандарт";
+                  if (pack.equals(Library.COLOR)) return "Свой цвет";
+                  return pack.toLowerCase(Locale.ROOT).endsWith(".zip")
+                          ? pack.substring(0, pack.length() - 4) : pack;
+              }
+
+              private void scrollbar(DrawContext c, int bx, float value, int max) {
+                  if (max <= 0) return;
+                  int view = bottom() - top();
+                  int size = Math.max(16, view * view / (view + max));
+                  int by = top() + Math.round((view - size) * Math.min(1f, value / max));
+                  c.fill(bx, top(), bx + 2, bottom(), 0x30FFFFFF);
+                  c.fill(bx, by, bx + 2, by + size, accent());
+              }
+
+              @Override
+              public void render(DrawContext c, int mx, int my, float delta) {
+                  super.render(c, mx, my, delta);
+                  long now = Util.getMeasuringTimeMs();
+                  float ms = lastFrame == 0 ? 16 : Math.min(100, now - lastFrame);
+                  lastFrame = now;
+                  step = 1f - (float) Math.exp(-ms / 60f);
+                  scroll += (scrollTarget - scroll) * step;
+                  menuScroll += (menuTarget - menuScroll) * step;
+                  iconBudget = System.nanoTime() + 4_000_000L;
+
+                  int accent = accent();
+                  String tooltip = null;
+                  boolean inView = my >= top() && my < bottom();
+                  boolean armor = category.id().startsWith("armor_");
+
+                  box(c, x, y, w - 110, h, PANEL);
+                  box(c, sideX, y, 104, h, PANEL);
+                  c.fill(x + 10, y + 19, x + 58, y + 20, accent);
+                  c.drawTextWithShadow(textRenderer, "MixPacks", x + 10, y + 9, WHITE);
+                  c.drawTextWithShadow(textRenderer,
+                          shorten(category.title() + "  " + (options.size() - 1), gridW - 96), gridX, y + 9, WHITE);
+                  search.render(c, mx, my, delta);
+
+                  c.enableScissor(x, top(), gridX, bottom());
+                  for (int i = 0; i < Library.CATEGORIES.size(); i++) {
+                      Category cat = Library.CATEGORIES.get(i);
+                      Library.Talisman t = Library.talisman(cat);
+                      int ry = top() + i * ROW - Math.round(menuScroll);
+                      boolean active = cat == category;
+                      float a = animate("m" + cat.id(), active || inView && in(mx, my, x + 5, ry, 94, ROW - 1));
+                      if (a > 0.02f) {
+                          box(c, x + 5, ry, 94, ROW - 1, active ? alpha(accent, a) : alpha(WHITE, a * 0.2f));
+                      }
+                      if (t != null) c.fill(x + 9, ry + 4, x + 14, ry + 9, 0xFF000000 | t.color());
+                      c.drawTextWithShadow(textRenderer, shorten(cat.title(), t != null ? 70 : 78),
+                              x + (t != null ? 18 : 9), ry + 3, active ? WHITE : GRAY);
+                      if (choice.containsKey(cat.id())) {
+                          c.fill(x + 92, ry + 5, x + 95, ry + 8, active ? WHITE : accent);
+                      }
+                  }
+                  c.disableScissor();
+                  scrollbar(c, x + 102, menuScroll, maxMenu());
+
+                  String current = choice.get(category.id());
+                  String shown = current;
+                  boolean hovering = false;
+                  c.enableScissor(gridX, top(), gridX + gridW, bottom());
+                  for (int i = 0; i < options.size(); i++) {
+                      int cx = gridX + (i % columns) * cellW;
+                      int cy = top() + (i / columns) * CELL_H - Math.round(scroll);
+                      if (cy + CELL_H < top() || cy > bottom()) continue;
+                      String pack = options.get(i);
+                      boolean hover = inView && in(mx, my, cx, cy, cellW - 4, CELL_H - 4);
+                      boolean active = Objects.equals(pack, current);
+                      float a = animate("c" + pack, hover);
+                      if (active) {
+                          box(c, cx, cy, cellW - 4, CELL_H - 4, accent);
+                          box(c, cx + 1, cy + 1, cellW - 6, CELL_H - 6, 0x50000000);
+                      } else {
+                          box(c, cx, cy, cellW - 4, CELL_H - 4, alpha(WHITE, 0.16f + a * 0.2f));
+                      }
+                      drawIcon(c, pack, cx + (cellW - 4) / 2, cy + 21, cellW - 12, armor ? 32 : 28 + Math.round(a * 4));
+                      c.drawCenteredTextWithShadow(textRenderer, shorten(title(pack), cellW - 10),
+                              cx + (cellW - 4) / 2, cy + CELL_H - 15, WHITE);
+                      if (hover) {
+                          hovering = true;
+                          shown = pack;
+                          tooltip = pack == null ? "Стандарт" : title(pack)
+                                  + (pack.equals(Library.COLOR) ? "  (ПКМ: всем талисманам)" : "  (ПКМ: весь пак)");
+                      }
+                  }
+                  c.disableScissor();
+                  scrollbar(c, gridX + gridW + 3, scroll, maxScroll());
+                  if (options.size() == 1) {
+                      c.drawCenteredTextWithShadow(textRenderer,
+                              shorten(query.isBlank() ? "Откройте каталог или перетащите .zip" : "Ничего не найдено", gridW),
+                              gridX + gridW / 2, top() + CELL_H + 14, GRAY);
+                  }
+
+                  int center = sideX + 52;
+                  c.drawTextWithShadow(textRenderer, hovering ? "Просмотр" : "Выбрано", sideX + 8, y + 9, GRAY);
+                  if (armor) {
+                      drawIcon(c, shown, center, y + 60, 92, 64);
+                  } else {
+                      if (client != null && client.player != null) {
+                          InventoryScreen.drawEntity(c, sideX + 8, y + 20, sideX + 96, y + 82,
+                                  26, 0.0625f, mx, my, client.player);
+                      }
+                      drawIcon(c, shown, center, y + 97, 92, 26);
+                  }
+                  c.drawCenteredTextWithShadow(textRenderer, shorten(title(shown), 92), center, y + 114, WHITE);
+
+                  if (button(c, "Каталог паков", sideX + 6, y + h - 94, 92, true, mx, my)) {
+                      tooltip = "Найти и скачать паки с Modrinth";
+                  }
+                  for (int n = 1; n <= 3; n++) {
+                      if (button(c, String.valueOf(n), sideX + 6 + (n - 1) * 31, y + h - 76, 30, hasPreset(n), mx, my)) {
+                          tooltip = "Набор " + n + ": ЛКМ загрузить, ПКМ сохранить";
+                      }
+                  }
+                  if (button(c, "Папка", sideX + 6, y + h - 58, 45, false, mx, my)) tooltip = "Открыть resourcepacks";
+                  if (button(c, "Цвет", sideX + 53, y + h - 58, 45, false, mx, my)) tooltip = "Сменить цвет меню";
+                  if (button(c, "Сброс", sideX + 6, y + h - 40, 45, false, mx, my)) tooltip = "Сбросить все категории";
+                  if (button(c, "Микс", sideX + 53, y + h - 40, 45, false, mx, my)) tooltip = "Случайный микс";
+                  button(c, "Готово", sideX + 6, y + h - 22, 92, true, mx, my);
+
+                  if (now < messageUntil) {
+                      int mw = textRenderer.getWidth(message) + 16;
+                      box(c, gridX + gridW / 2 - mw / 2, y + h - 28, mw, 18, 0xF0101218);
+                      c.drawCenteredTextWithShadow(textRenderer, message, gridX + gridW / 2, y + h - 23, WHITE);
+                  }
+                  if (tooltip != null) c.drawTooltip(textRenderer, Text.literal(tooltip), mx, my);
+              }
+
+              private boolean button(DrawContext c, String text, int bx, int by, int bw, boolean filled, int mx, int my) {
+                  boolean hover = in(mx, my, bx, by, bw, 16);
+                  float a = animate("b" + text, hover);
+                  box(c, bx, by, bw, 16, filled ? accent() : CARD);
+                  if (a > 0.02f) box(c, bx, by, bw, 16, alpha(WHITE, a * 0.25f));
+                  c.drawCenteredTextWithShadow(textRenderer, text, bx + bw / 2, by + 4, WHITE);
+                  return hover;
+              }
+
+              private void drawIcon(DrawContext c, String pack, int cx, int cy, int maxW, int maxH) {
+                  String key = category.id() + "|" + pack;
+                  if (!icons.containsKey(key)) {
+                      if (System.nanoTime() > iconBudget) return;
+                      icons.put(key, loadIcon(pack));
+                  }
+                  Icon icon = icons.get(key);
+                  if (icon == null) {
+                      c.drawCenteredTextWithShadow(textRenderer, pack == null ? "—" : "?", cx, cy - 4, GRAY);
+                      return;
+                  }
+                  float scale = Math.min((float) maxW / icon.w(), (float) maxH / icon.h());
+                  int dw = Math.max(1, Math.round(icon.w() * scale));
+                  int dh = Math.max(1, Math.round(icon.h() * scale));
+                  int left = cx - dw / 2, up = cy - dh / 2;
+                  if (category.id().startsWith("armor_") && icon.h() == icon.w() * 2) {
+                      drawSkin(c, left, up, Math.max(1, dh / 32));
+                  }
+                  c.drawTexture(RenderLayer::getGuiTextured, icon.id(), left, up, 0f, 0f,
+                          dw, dh, icon.w(), icon.h(), icon.w(), icon.h());
+              }
+
+              /** Скин игрока под бронёй, вид спереди. */
+              private void drawSkin(DrawContext c, int left, int up, int s) {
+                  if (client == null || client.player == null) return;
+                  Identifier skin = client.player.getSkinTextures().texture();
+                  int[][] parts = { // u, v, ширина, высота, x, y
+                          {8, 8, 8, 8, 4, 0}, {20, 20, 8, 12, 4, 8}, {44, 20, 4, 12, 0, 8},
+                          {36, 52, 4, 12, 12, 8}, {4, 20, 4, 12, 4, 20}, {20, 52, 4, 12, 8, 20}};
+                  for (int[] p : parts) {
+                      c.drawTexture(RenderLayer::getGuiTextured, skin, left + p[4] * s, up + p[5] * s,
+                              (float) p[0], (float) p[1], p[2] * s, p[3] * s, p[2], p[3], 64, 64);
+                  }
+              }
+
+              private Icon loadIcon(String name) {
+                  PackLibrary.Pack pack = name == null ? Library.VANILLA : Library.get(name);
+                  if (pack == null || client == null) return null;
+                  try {
+                      BufferedImage image = Previews.make(category, pack);
+                      if (image == null) return null;
+                      ByteArrayOutputStream png = new ByteArrayOutputStream();
+                      ImageIO.write(image, "png", png);
+                      NativeImage texture = NativeImage.read(new ByteArrayInputStream(png.toByteArray()));
+                      Identifier id = Identifier.of("mixpacks", "icon/" + nextIcon++);
+                      client.getTextureManager().registerTexture(id, new NativeImageBackedTexture(texture));
+                      return new Icon(id, image.getWidth(), image.getHeight());
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Предпросмотр {}: {}", name, e.toString());
+                      return null;
+                  }
+              }
+
+              // ---------- Управление ----------
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int button) {
+                  if (super.mouseClicked(mx, my, button)) return true;
+                  setFocused(null);
+                  if (button != 0 && button != 1) return false;
+                  boolean right = button == 1;
+                  for (int n = 1; n <= 3; n++) {
+                      if (in(mx, my, sideX + 6 + (n - 1) * 31, y + h - 76, 30, 16)) {
+                          if (right) savePreset(n);
+                          else loadPreset(n);
+                          return true;
+                      }
+                  }
+                  if (!right) {
+                      if (in(mx, my, sideX + 6, y + h - 94, 92, 16)) {
+                          if (client != null) client.setScreen(new CatalogScreen(this, accent()));
+                          return true;
+                      }
+                      if (in(mx, my, sideX + 6, y + h - 58, 45, 16)) {
+                          Util.getOperatingSystem().open(PackLibrary.folder().toUri());
+                          return true;
+                      }
+                      if (in(mx, my, sideX + 53, y + h - 58, 45, 16)) {
+                          String next = String.valueOf((theme() + 1) % THEMES.length);
+                          saveMeta(map -> map.put("_theme", next));
+                          return true;
+                      }
+                      if (in(mx, my, sideX + 6, y + h - 40, 45, 16)) {
+                          clearChoice();
+                          say("Всё сброшено");
+                          return true;
+                      }
+                      if (in(mx, my, sideX + 53, y + h - 40, 45, 16)) {
+                          randomMix();
+                          return true;
+                      }
+                      if (in(mx, my, sideX + 6, y + h - 22, 92, 16)) {
+                          finish();
+                          return true;
+                      }
+                  }
+                  if (my < top() || my >= bottom()) return false;
+                  for (int i = 0; i < Library.CATEGORIES.size(); i++) {
+                      if (in(mx, my, x + 5, top() + i * ROW - Math.round(menuScroll), 94, ROW - 1)) {
+                          category = Library.CATEGORIES.get(i);
+                          scroll = 0;
+                          scrollTarget = 0;
+                          filter();
+                          return true;
+                      }
+                  }
+                  for (int i = 0; i < options.size(); i++) {
+                      int cx = gridX + (i % columns) * cellW;
+                      int cy = top() + (i / columns) * CELL_H - Math.round(scroll);
+                      if (in(mx, my, cx, cy, cellW - 4, CELL_H - 4)) {
+                          String pack = options.get(i);
+                          if (pack == null) choice.remove(category.id());
+                          else if (right) applyEverywhere(pack);
+                          else choice.put(category.id(), pack);
+                          return true;
+                      }
+                  }
+                  return false;
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double dx, double dy) {
+                  if (mx < gridX) menuTarget = clamp(menuTarget - (int) (dy * ROW * 2), maxMenu());
+                  else scrollTarget = clamp(scrollTarget - (int) (dy * CELL_H), maxScroll());
+                  return true;
+              }
+
+              @Override
+              public void onFilesDropped(List<Path> paths) {
+                  int added = 0, skipped = 0;
+                  for (Path path : paths) {
+                      String name = path.getFileName().toString();
+                      Path target = PackLibrary.folder().resolve(name);
+                      if (!name.toLowerCase(Locale.ROOT).endsWith(".zip") || Files.exists(target)) {
+                          skipped++;
+                          continue;
+                      }
+                      try {
+                          Files.createDirectories(PackLibrary.folder());
+                          Files.copy(path, target);
+                          added++;
+                      } catch (Exception e) {
+                          skipped++;
+                          MixPacksClient.LOG.warn("Не удалось скопировать {}: {}", name, e.toString());
+                      }
+                  }
+                  rescan();
+                  say("Добавлено: " + added + (skipped > 0 ? ", пропущено: " + skipped : ""));
+              }
+
+              @Override
+              public void removed() {
+                  if (client != null) {
+                      for (Icon icon : icons.values()) {
+                          if (icon != null) client.getTextureManager().destroyTexture(icon.id());
+                      }
+                  }
+                  icons.clear();
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+          }
+          EOF
+
+          rm -rf src
+          mv /tmp/fixed/src src
+          find src -type f
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
       - run: gradle build --stacktrace
       - uses: actions/upload-artifact@v4
         with:
