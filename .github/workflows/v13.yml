@@ -1,0 +1,325 @@
+name: MixPacks 1.3
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          text = pathlib.Path('.github/workflows/build.yml').read_text('utf-8')
+          start = text.find('run: |\n')
+          end = text.find('- uses: actions/setup-java')
+          if start < 0 or end < 0 or 'CatalogScreen.java' not in text or 'Previews.java' not in text:
+              print('::error::build.yml вставлен не полностью. Нужен большой код версии 1.2')
+              sys.exit(1)
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract.py
+          bash -e /tmp/prepare.sh
+          sed -i "s/version = '1.2.0'/version = '1.3.0'/" build.gradle
+          sed -i 's/"version": "1.2.0"/"version": "1.3.0"/' src/main/resources/fabric.mod.json
+
+          cat > src/main/java/mixpacks/Armor3D.java <<'EOF'
+          package mixpacks;
+
+          import java.awt.image.BufferedImage;
+          import java.util.Arrays;
+
+          /** Рисует объёмного персонажа в броне. */
+          public final class Armor3D {
+              private static final int W = 96, H = 128;
+              private static final float SCALE = 3.4f, TILT = 0.25f;
+
+              private final BufferedImage out = new BufferedImage(W, H, BufferedImage.TYPE_INT_ARGB);
+              private final float[] depth = new float[W * H];
+              private final float sin, cos;
+
+              private Armor3D(float angle) {
+                  sin = (float) Math.sin(angle);
+                  cos = (float) Math.cos(angle);
+                  Arrays.fill(depth, Float.MAX_VALUE);
+              }
+
+              public static BufferedImage render(BufferedImage skin, BufferedImage top,
+                                                 BufferedImage legs, float angle) {
+                  Armor3D r = new Armor3D(angle);
+                  if (skin != null) {
+                      r.box(skin, 0, 0, -4, 0, -4, 8, 8, 8, 0f, false);
+                      r.box(skin, 16, 16, -4, 8, -2, 8, 12, 4, 0f, false);
+                      r.box(skin, 40, 16, -8, 8, -2, 4, 12, 4, 0f, false);
+                      r.box(skin, 32, 48, 4, 8, -2, 4, 12, 4, 0f, false);
+                      r.box(skin, 0, 16, -4, 20, -2, 4, 12, 4, 0f, false);
+                      r.box(skin, 16, 48, 0, 20, -2, 4, 12, 4, 0f, false);
+                  }
+                  if (legs != null) {
+                      r.box(legs, 16, 16, -4, 8, -2, 8, 12, 4, 0.5f, false);
+                      r.box(legs, 0, 16, -4, 20, -2, 4, 12, 4, 0.5f, false);
+                      r.box(legs, 0, 16, 0, 20, -2, 4, 12, 4, 0.5f, true);
+                  }
+                  if (top != null) {
+                      r.box(top, 0, 16, -4, 20, -2, 4, 12, 4, 0.9f, false);
+                      r.box(top, 0, 16, 0, 20, -2, 4, 12, 4, 0.9f, true);
+                      r.box(top, 16, 16, -4, 8, -2, 8, 12, 4, 1f, false);
+                      r.box(top, 40, 16, -8, 8, -2, 4, 12, 4, 1f, false);
+                      r.box(top, 40, 16, 4, 8, -2, 4, 12, 4, 1f, true);
+                      r.box(top, 0, 0, -4, 0, -4, 8, 8, 8, 1f, false);
+                      r.box(top, 32, 0, -4, 0, -4, 8, 8, 8, 1.5f, false);
+                  }
+                  return r.out;
+              }
+
+              private void box(BufferedImage img, int u, int v, float x, float y, float z,
+                               int w, int h, int d, float e, boolean mirror) {
+                  float x0 = x - e, y0 = y - e, z0 = z - e;
+                  float x1 = x + w + e, y1 = y + h + e, z1 = z + d + e;
+                  float bw = x1 - x0, bh = y1 - y0, bd = z1 - z0;
+                  float m = mirror ? x0 + x1 : Float.NaN;
+                  face(img, u + d, v + d, w, h, x0, y0, z0, bw, 0, 0, 0, bh, 0, 0.88f, m);
+                  face(img, u + 2 * d + w, v + d, w, h, x1, y0, z1, -bw, 0, 0, 0, bh, 0, 0.88f, m);
+                  face(img, u, v + d, d, h, x0, y0, z1, 0, 0, -bd, 0, bh, 0, 0.7f, m);
+                  face(img, u + d + w, v + d, d, h, x1, y0, z0, 0, 0, bd, 0, bh, 0, 0.7f, m);
+                  face(img, u + d, v, w, d, x0, y0, z1, bw, 0, 0, 0, 0, -bd, 1f, m);
+                  face(img, u + d + w, v, w, d, x0, y1, z1, bw, 0, 0, 0, 0, -bd, 0.55f, m);
+              }
+
+              private float sx(float x, float z) {
+                  return (x * cos + z * sin) * SCALE;
+              }
+
+              private float sy(float x, float y, float z) {
+                  float back = -x * sin + z * cos;
+                  return (y * (float) Math.cos(TILT) - back * (float) Math.sin(TILT)) * SCALE;
+              }
+
+              private float sz(float x, float y, float z) {
+                  float back = -x * sin + z * cos;
+                  return y * (float) Math.sin(TILT) + back * (float) Math.cos(TILT);
+              }
+
+              private void face(BufferedImage img, int tu, int tv, int tw, int th,
+                                float px, float py, float pz, float ux, float uy, float uz,
+                                float vx, float vy, float vz, float shade, float mirror) {
+                  if (!Float.isNaN(mirror)) {
+                      px = mirror - px;
+                      ux = -ux;
+                      vx = -vx;
+                  }
+                  float ox = W / 2f + sx(px, pz), oy = H / 2f + sy(px, py - 16, pz);
+                  float ax = sx(ux, uz), ay = sy(ux, uy, uz);
+                  float bx = sx(vx, vz), by = sy(vx, vy, vz);
+                  float det = ax * by - ay * bx;
+                  if (Math.abs(det) < 0.01f) return;
+                  float oz = sz(px, py - 16, pz), az = sz(ux, uy, uz), bz = sz(vx, vy, vz);
+                  int minX = Math.max(0, (int) Math.floor(ox + Math.min(0, ax) + Math.min(0, bx)));
+                  int maxX = Math.min(W - 1, (int) Math.ceil(ox + Math.max(0, ax) + Math.max(0, bx)));
+                  int minY = Math.max(0, (int) Math.floor(oy + Math.min(0, ay) + Math.min(0, by)));
+                  int maxY = Math.min(H - 1, (int) Math.ceil(oy + Math.max(0, ay) + Math.max(0, by)));
+                  float s = img.getWidth() / 64f;
+                  for (int yy = minY; yy <= maxY; yy++) {
+                      for (int xx = minX; xx <= maxX; xx++) {
+                          float dx = xx + 0.5f - ox, dy = yy + 0.5f - oy;
+                          float a = (dx * by - dy * bx) / det;
+                          float b = (ax * dy - ay * dx) / det;
+                          if (a < 0 || a >= 1 || b < 0 || b >= 1) continue;
+                          float z = oz + a * az + b * bz;
+                          int i = yy * W + xx;
+                          if (z >= depth[i]) continue;
+                          int tx = (int) ((tu + a * tw) * s), ty = (int) ((tv + b * th) * s);
+                          if (tx >= img.getWidth() || ty >= img.getHeight()) continue;
+                          int p = img.getRGB(tx, ty);
+                          if (p >>> 24 < 26) continue;
+                          depth[i] = z;
+                          int red = Math.round((p >> 16 & 255) * shade);
+                          int green = Math.round((p >> 8 & 255) * shade);
+                          int blue = Math.round((p & 255) * shade);
+                          out.setRGB(xx, yy, 0xFF000000 | red << 16 | green << 8 | blue);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > /tmp/patch.py <<'PYEOF'
+          import pathlib, re, sys
+          ROOT = pathlib.Path('src/main/java/mixpacks')
+
+          def fail(name, what):
+              print('::error::Не найдено место в ' + name + ': ' + what[:80])
+              sys.exit(1)
+
+          def sub(name, old, new):
+              path = ROOT / name
+              text = path.read_text('utf-8')
+              pattern = r'\s+'.join(re.escape(t) for t in old.split())
+              text, n = re.subn(pattern, lambda m: new, text)
+              if n == 0:
+                  fail(name, old)
+              path.write_text(text, 'utf-8')
+
+          # Броня в 3D
+          path = ROOT / 'Previews.java'
+          text = path.read_text('utf-8')
+          armor = '''private static String armorKey = "";
+              private static BufferedImage armorTop, armorLegs, steve;
+
+              private static BufferedImage armor(PackLibrary.Pack pack, String material, boolean vanilla) {
+                  return armor(pack, material, vanilla, 0.6f);
+              }
+
+              static BufferedImage armor(PackLibrary.Pack pack, String material, boolean vanilla, float angle) {
+                  String base = "minecraft/textures/entity/equipment/";
+                  String topKey = base + "humanoid/" + material + ".png";
+                  String legKey = base + "humanoid_leggings/" + material + ".png";
+                  if (!vanilla && !pack.files().containsKey(topKey) && !pack.files().containsKey(legKey)) return null;
+                  String key = pack.name() + "|" + pack.modified() + "|" + material;
+                  if (!key.equals(armorKey)) {
+                      armorTop = read(pack, topKey);
+                      armorLegs = read(pack, legKey);
+                      armorKey = key;
+                  }
+                  if (armorTop == null && armorLegs == null) return null;
+                  if (steve == null) {
+                      steve = read(Library.VANILLA, "minecraft/textures/entity/player/wide/steve.png");
+                  }
+                  return Armor3D.render(steve, armorTop, armorLegs, angle);
+              }
+
+              '''
+          text, n = re.subn(r'private static BufferedImage armor\(.*?(?=// -+ Шрифты)',
+                            lambda m: armor, text, count=1, flags=re.S)
+          if n == 0:
+              fail('Previews.java', 'armor')
+          path.write_text(text, 'utf-8')
+
+          sub('MixScreen.java', 'armor ? 32 : 28', 'armor ? 40 : 28')
+          sub('MixScreen.java', 'drawIcon(c, shown, center, y + 60, 92, 64);',
+              'drawArmor(c, shown, center, y + 62, 84);')
+          sub('MixScreen.java', 'private Icon loadIcon(String name) {', '''private void drawArmor(DrawContext c, String pack, int cx, int cy, int size) {
+                  int now = (int) (Util.getMeasuringTimeMs() / 90 % 24);
+                  String base = "3d|" + category.id() + "|" + pack + "|";
+                  if (!icons.containsKey(base + now) && System.nanoTime() <= iconBudget) {
+                      icons.put(base + now, armorFrame(pack, now));
+                  }
+                  Icon icon = null;
+                  for (int i = 0; i < 24 && icon == null; i++) {
+                      icon = icons.get(base + Math.floorMod(now - i, 24));
+                  }
+                  if (icon == null) {
+                      drawIcon(c, pack, cx, cy, 92, size);
+                      return;
+                  }
+                  int dw = size * icon.w() / icon.h();
+                  c.drawTexture(RenderLayer::getGuiTextured, icon.id(), cx - dw / 2, cy - size / 2, 0f, 0f,
+                          dw, size, icon.w(), icon.h(), icon.w(), icon.h());
+              }
+
+              private Icon armorFrame(String name, int frame) {
+                  PackLibrary.Pack pack = name == null ? Library.VANILLA : Library.get(name);
+                  if (pack == null || client == null) return null;
+                  try {
+                      BufferedImage image = Previews.armor(pack, category.id().substring(6),
+                              name == null, (float) (frame * Math.PI / 12));
+                      if (image == null) return null;
+                      ByteArrayOutputStream png = new ByteArrayOutputStream();
+                      ImageIO.write(image, "png", png);
+                      NativeImage texture = NativeImage.read(new ByteArrayInputStream(png.toByteArray()));
+                      Identifier id = Identifier.of("mixpacks", "icon/" + nextIcon++);
+                      client.getTextureManager().registerTexture(id, new NativeImageBackedTexture(texture));
+                      return new Icon(id, image.getWidth(), image.getHeight());
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+
+              private Icon loadIcon(String name) {''')
+
+          # Быстрое меню при сотнях паков
+          sub('Library.java', 'private static int nextFile;', '''private static int nextFile;
+              private static final Map<String, Boolean> HAS = new ConcurrentHashMap<>();''')
+          sub('Library.java', 'PackLibrary.has(category, pack)',
+              'HAS.computeIfAbsent(pack.name() + "|" + pack.modified() + "|" + category.id(),'
+              ' k -> PackLibrary.has(category, pack))')
+
+          # Каталог всех паков
+          C = 'CatalogScreen.java'
+          sub(C, '{"Подборка", null},', '{"Подборка", null}, {"Все паки", ""},')
+          sub(C, 'i * 17', 'i * 15')
+          sub(C, '74, 15', '74, 14')
+          sub(C, 'private boolean started;', '''private boolean started, loading;
+              private String current;
+              private int total;''')
+          sub(C, 'private void load(String text) { int id = ++request; scroll = 0; entries = new ArrayList<>(); status = "Загрузка...";',
+              '''private void load(String text) {
+                  current = text;
+                  total = 0;
+                  scroll = 0;
+                  entries = new ArrayList<>();
+                  status = "Загрузка...";
+                  fetch(text, 0);
+              }
+
+              private void downloadMany() {
+                  int count = 0;
+                  for (int i = scroll / ROW; i < entries.size() && count < 20; i++) {
+                      if (states.containsKey(entries.get(i).slug())) continue;
+                      download(entries.get(i));
+                      count++;
+                  }
+              }
+
+              private void fetch(String text, int offset) {
+                  int id = ++request;
+                  loading = true;''')
+          sub(C, '"/search?limit=60&index=relevance&query="',
+              '"/search?limit=100&offset=" + offset + "&index="'
+              ' + (text.isEmpty() ? "downloads" : "relevance") + "&query="')
+          sub(C, 'String result = "";', 'String result = "";\n int found = 0;')
+          sub(C, 'JsonElement json = JsonParser.parseString(getText(url));',
+              '''JsonElement json = JsonParser.parseString(getText(url));
+                          if (json.isJsonObject()) found = json.getAsJsonObject().get("total_hits").getAsInt();''')
+          sub(C, 'String finalStatus = result;', 'String finalStatus = result;\n int finalTotal = found;')
+          sub(C, 'if (id != request) return; entries = list; status = finalStatus;',
+              '''if (id != request) return;
+                          loading = false;
+                          List<Entry> all = new ArrayList<>(entries);
+                          all.addAll(list);
+                          entries = all;
+                          if (finalTotal > 0) total = finalTotal;
+                          status = all.isEmpty() ? finalStatus : "";''')
+          sub(C, '"Каталог Modrinth", x + 10',
+              'total > 0 ? "Паков: " + total : "Каталог Modrinth", x + 10')
+          sub(C, 'search.render(c, mx, my, delta);', '''search.render(c, mx, my, delta);
+                  if (w >= 400) {
+                      MixScreen.box(c, x + w - 282, y + 5, 86, 16, accent);
+                      c.drawCenteredTextWithShadow(textRenderer, "Скачать 20", x + w - 239, y + 9, 0xFFFFFFFF);
+                  }''')
+          sub(C, 'if (my < top() || my >= bottom()) return false;',
+              '''if (w >= 400 && MixScreen.in(mx, my, x + w - 282, y + 5, 86, 16)) {
+                      downloadMany();
+                      return true;
+                  }
+                  if (my < top() || my >= bottom()) return false;''')
+          sub(C, 'scroll = Math.max(0, Math.min(max, scroll - (int) (dy * ROW))); return true;',
+              '''scroll = Math.max(0, Math.min(max, scroll - (int) (dy * ROW * 2)));
+                  if (!loading && current != null && entries.size() < total && scroll > max - ROW * 10) {
+                      fetch(current, entries.size());
+                  }
+                  return true;''')
+          PYEOF
+          python3 /tmp/patch.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-1.3
+          path: build/libs/
