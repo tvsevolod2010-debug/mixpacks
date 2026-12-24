@@ -1,0 +1,522 @@
+name: MixPacks 1.8
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract18.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          path = pathlib.Path('.github/workflows/v17.yml')
+          text = path.read_text('utf-8') if path.exists() else ''
+          start = text.find('run: |\n')
+          end = text.rfind('- uses: actions/setup-java')
+          if start < 0 or end < 0 or 'MixPacks-1.7' not in text:
+              print('::error::Файл v17.yml не найден или вставлен не полностью')
+              sys.exit(1)
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare17.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract18.py
+          bash -e /tmp/prepare17.sh
+          sed -i "s/version = '1.7.0'/version = '1.8.0'/" build.gradle
+          sed -i 's/"version": "1.7.0"/"version": "1.8.0"/' src/main/resources/fabric.mod.json
+          J=src/main/java/mixpacks
+
+          cat > "$J/Installer.java" <<'EOF'
+          package mixpacks;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import java.io.InputStream;
+          import java.net.URI;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+          import java.time.Duration;
+          import java.util.Locale;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.atomic.AtomicInteger;
+          import net.minecraft.client.MinecraftClient;
+
+          /** Скачивает все подборки с Modrinth по нажатию кнопки. */
+          public final class Installer {
+              private static final String[] SLUGS = "@SLUGS@".split(" ");
+              private static final AtomicInteger DONE = new AtomicInteger(), FAILED = new AtomicInteger();
+              private static final HttpClient HTTP = HttpClient.newBuilder()
+                      .followRedirects(HttpClient.Redirect.NORMAL)
+                      .connectTimeout(Duration.ofSeconds(15)).build();
+              private static volatile boolean running, finished;
+
+              private Installer() {}
+
+              public static boolean running() {
+                  return running;
+              }
+
+              public static String label() {
+                  if (running) return "Качаю " + DONE.get() + "/" + SLUGS.length;
+                  if (finished) return FAILED.get() == 0 ? "Паки готовы" : "Ошибок: " + FAILED.get() + ", ещё раз";
+                  return "Скачать " + SLUGS.length + " паков";
+              }
+
+              public static void start(Runnable after) {
+                  if (running) return;
+                  running = true;
+                  finished = false;
+                  DONE.set(0);
+                  FAILED.set(0);
+                  ExecutorService pool = Executors.newFixedThreadPool(4, task -> {
+                      Thread thread = new Thread(task, "MixPacks download");
+                      thread.setDaemon(true);
+                      return thread;
+                  });
+                  for (String slug : SLUGS) {
+                      pool.submit(() -> {
+                          try {
+                              install(slug);
+                          } catch (Exception e) {
+                              FAILED.incrementAndGet();
+                              MixPacksClient.LOG.warn("Скачивание {}: {}", slug, e.toString());
+                          }
+                          if (DONE.incrementAndGet() == SLUGS.length) {
+                              running = false;
+                              finished = true;
+                              MinecraftClient.getInstance().execute(after);
+                          }
+                      });
+                  }
+                  pool.shutdown();
+              }
+
+              private static HttpRequest request(String url) {
+                  return HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(120))
+                          .header("User-Agent", "MixPacks/1.8.0 (Minecraft Fabric mod)").build();
+              }
+
+              private static JsonArray versions(String slug) throws Exception {
+                  String url = "https://api.modrinth.com/v2/project/" + slug
+                          + "/version?game_versions=%5B%221.21.4%22%5D";
+                  for (int attempt = 0; ; attempt++) {
+                      HttpResponse<String> r = HTTP.send(request(url), HttpResponse.BodyHandlers.ofString());
+                      if (r.statusCode() == 200) return JsonParser.parseString(r.body()).getAsJsonArray();
+                      if (r.statusCode() != 429 || attempt >= 3) {
+                          throw new IllegalStateException("код " + r.statusCode());
+                      }
+                      Thread.sleep(20_000);
+                  }
+              }
+
+              private static void install(String slug) throws Exception {
+                  JsonArray versions = versions(slug);
+                  if (versions.isEmpty()) return;
+                  JsonArray files = versions.get(0).getAsJsonObject().getAsJsonArray("files");
+                  if (files.isEmpty()) return;
+                  JsonObject file = files.get(0).getAsJsonObject();
+                  for (JsonElement el : files) {
+                      if (el.getAsJsonObject().get("primary").getAsBoolean()) file = el.getAsJsonObject();
+                  }
+                  String url = file.get("url").getAsString();
+                  String name = file.get("filename").getAsString().replaceAll("[\\\\/:*?\"<>|]", "_");
+                  if (!url.startsWith("https://cdn.modrinth.com/")
+                          || !name.toLowerCase(Locale.ROOT).endsWith(".zip")) return;
+                  Files.createDirectories(PackLibrary.folder());
+                  Path target = PackLibrary.folder().resolve(name);
+                  if (Files.exists(target)) return;
+                  Path part = Files.createTempFile("mixpacks", ".part");
+                  try {
+                      HttpResponse<InputStream> r = HTTP.send(request(url), HttpResponse.BodyHandlers.ofInputStream());
+                      try (InputStream in = r.body()) {
+                          if (r.statusCode() != 200) throw new IllegalStateException("код " + r.statusCode());
+                          Files.copy(in, part, StandardCopyOption.REPLACE_EXISTING);
+                      }
+                      Files.move(part, target);
+                  } finally {
+                      Files.deleteIfExists(part);
+                  }
+              }
+          }
+          EOF
+
+          cat > "$J/Art.java" <<'EOF'
+          package mixpacks;
+
+          import java.awt.Color;
+          import java.awt.Graphics2D;
+          import java.awt.geom.AffineTransform;
+          import java.awt.image.BufferedImage;
+          import java.io.InputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+          import javax.imageio.ImageIO;
+
+          /** Предпросмотр травы и блеска, перекраска тотемов. */
+          public final class Art {
+              public static final List<String> GLINTS = List.of(
+                      "#n:FF3B30:Красный", "#n:FF9500:Оранжевый", "#n:FFD60A:Золотой", "#n:35C759:Зелёный",
+                      "#n:35E0E0:Бирюзовый", "#n:2F7BFF:Синий", "#n:9B35F0:Фиолетовый", "#n:FF4FA3:Розовый",
+                      "#n:FFFFFF:Белый", "#n:7A0012:Кровавый");
+              private static final String SWORD = "minecraft/textures/item/netherite_sword.png";
+              private static final String GLINT = "minecraft/textures/misc/enchanted_glint_";
+
+              private Art() {}
+
+              private static int light(int p) {
+                  return Math.max(p >> 16 & 255, Math.max(p >> 8 & 255, p & 255));
+              }
+
+              private static int blend(int a, int b, float t) {
+                  int result = 0;
+                  for (int shift = 16; shift >= 0; shift -= 8) {
+                      int from = a >> shift & 255, to = b >> shift & 255;
+                      result |= Math.max(0, Math.min(255, Math.round(from + (to - from) * t))) << shift;
+                  }
+                  return result;
+              }
+
+              private static int multiply(int a, int b) {
+                  int result = 0;
+                  for (int shift = 16; shift >= 0; shift -= 8) {
+                      result |= (a >> shift & 255) * (b >> shift & 255) / 255 << shift;
+                  }
+                  return result;
+              }
+
+              private static BufferedImage frame(BufferedImage img) {
+                  int w = img.getWidth(), h = img.getHeight();
+                  return h > w && h % w == 0 ? img.getSubimage(0, 0, w, w) : img;
+              }
+
+              // ---------- Тотем в цвете талисмана ----------
+
+              /** Плоский ли тотем: у объёмных моделей картинка это развёртка. */
+              public static boolean flat(PackLibrary.Pack pack) {
+                  Path model = pack.files().get("minecraft/models/item/totem_of_undying.json");
+                  if (model == null) return true;
+                  try {
+                      return !Files.readString(model).contains("\"elements\"")
+                              && Files.readString(model).contains("item/generated");
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+
+              public static Path recolor(Path source, int color) throws java.io.IOException {
+                  BufferedImage img;
+                  try (InputStream in = Files.newInputStream(source)) {
+                      img = ImageIO.read(in);
+                  }
+                  if (img == null) return null;
+                  img = frame(img);
+                  int w = img.getWidth(), h = img.getHeight();
+                  BufferedImage out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+                  for (int y = 0; y < h; y++) {
+                      for (int x = 0; x < w; x++) {
+                          int p = img.getRGB(x, y);
+                          if (p >>> 24 == 0) continue;
+                          float k = light(p) / 255f;
+                          int painted = blend(0x08080C, color, Math.min(1f, 0.1f + k * 1.1f));
+                          if (k > 0.8f) painted = blend(painted, 0xFFFFFF, (k - 0.8f) * 2f);
+                          out.setRGB(x, y, p & 0xFF000000 | blend(p & 0xFFFFFF, painted, 0.75f));
+                      }
+                  }
+                  Path file = Library.tempFile(".png");
+                  ImageIO.write(out, "png", file.toFile());
+                  return file;
+              }
+
+              // ---------- Блеск чар ----------
+
+              public static Map<String, Path> glintFiles(String name) {
+                  Map<String, Path> files = new HashMap<>();
+                  try {
+                      int color = Integer.parseInt(name.substring(3, name.lastIndexOf(':')), 16);
+                      for (String part : List.of("item", "entity", "armor")) {
+                          BufferedImage img = Previews.read(Library.VANILLA, GLINT + part + ".png");
+                          if (img == null) continue;
+                          int max = 1;
+                          for (int y = 0; y < img.getHeight(); y++) {
+                              for (int x = 0; x < img.getWidth(); x++) max = Math.max(max, light(img.getRGB(x, y)));
+                          }
+                          BufferedImage out = new BufferedImage(
+                                  img.getWidth(), img.getHeight(), BufferedImage.TYPE_INT_ARGB);
+                          for (int y = 0; y < img.getHeight(); y++) {
+                              for (int x = 0; x < img.getWidth(); x++) {
+                                  int p = img.getRGB(x, y);
+                                  out.setRGB(x, y, p & 0xFF000000 | blend(0, color, light(p) / (float) max));
+                              }
+                          }
+                          Path file = Library.tempFile(".png");
+                          ImageIO.write(out, "png", file.toFile());
+                          files.put(GLINT + part + ".png", file);
+                      }
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Блеск {}: {}", name, e.toString());
+                  }
+                  return files;
+              }
+
+              public static BufferedImage glint(PackLibrary.Pack pack) {
+                  PackLibrary.Pack source = pack.name().startsWith("#n:")
+                          ? new PackLibrary.Pack(pack.name(), 1, glintFiles(pack.name())) : pack;
+                  BufferedImage sword = Previews.read(Library.VANILLA, SWORD);
+                  BufferedImage glint = Previews.read(source, GLINT + "item.png");
+                  if (sword == null || glint == null) return null;
+                  sword = frame(sword);
+                  glint = frame(glint);
+                  BufferedImage out = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+                  for (int y = 0; y < 64; y++) {
+                      for (int x = 0; x < 64; x++) {
+                          int p = sword.getRGB(x * sword.getWidth() / 64, y * sword.getHeight() / 64);
+                          if (p >>> 24 == 0) continue;
+                          int g = glint.getRGB(x * glint.getWidth() / 64, y * glint.getHeight() / 64);
+                          float power = (g >>> 24) / 255f * 0.85f;
+                          int result = 0;
+                          for (int shift = 16; shift >= 0; shift -= 8) {
+                              int sum = Math.round((p >> shift & 255) + (g >> shift & 255) * power);
+                              result |= Math.min(255, sum) << shift;
+                          }
+                          out.setRGB(x, y, 0xFF000000 | result);
+                      }
+                  }
+                  return out;
+              }
+
+              /** Меч с цветной обводкой; отрицательный цвет означает радугу. */
+              public static BufferedImage glowSword(int color) {
+                  BufferedImage sword = Previews.read(Library.VANILLA, SWORD);
+                  if (sword == null) return null;
+                  sword = frame(sword);
+                  BufferedImage base = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+                  Graphics2D g = base.createGraphics();
+                  g.drawImage(sword, 8, 8, 48, 48, null);
+                  g.dispose();
+                  BufferedImage out = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+                  for (int y = 0; y < 64; y++) {
+                      for (int x = 0; x < 64; x++) {
+                          int p = base.getRGB(x, y);
+                          if (p >>> 24 != 0) {
+                              out.setRGB(x, y, p);
+                              continue;
+                          }
+                          double near = 99;
+                          for (int dy = -7; dy <= 7; dy++) {
+                              for (int dx = -7; dx <= 7; dx++) {
+                                  int sx = x + dx, sy = y + dy;
+                                  if (sx < 0 || sy < 0 || sx > 63 || sy > 63) continue;
+                                  if (base.getRGB(sx, sy) >>> 24 != 0) near = Math.min(near, Math.hypot(dx, dy));
+                              }
+                          }
+                          if (near > 7) continue;
+                          int rgb = color < 0 ? Color.HSBtoRGB((x + 63 - y) / 126f, 0.9f, 1f) & 0xFFFFFF : color;
+                          int alpha = near <= 2.3 ? 255 : (int) (130 * (1 - (near - 2.3) / 4.7));
+                          out.setRGB(x, y, Math.max(0, alpha) << 24 | rgb);
+                      }
+                  }
+                  return out;
+              }
+
+              // ---------- Блок травы ----------
+
+              public static BufferedImage grass(PackLibrary.Pack pack) {
+                  String block = "minecraft/textures/block/grass_block_";
+                  BufferedImage top = Previews.read(pack, block + "top.png");
+                  BufferedImage side = Previews.read(pack, block + "side.png");
+                  BufferedImage overlay = Previews.read(pack, block + "side_overlay.png");
+                  BufferedImage map = Previews.read(pack, "minecraft/textures/colormap/grass.png");
+                  if (top == null || side == null) return null;
+                  int color = map == null ? 0x91BD59
+                          : map.getRGB(map.getWidth() * 50 / 256, map.getHeight() * 173 / 256) & 0xFFFFFF;
+                  BufferedImage out = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
+                  Graphics2D g = out.createGraphics();
+                  face(g, paint(frame(top), color, 1f), 32, -16, 32, 16, 0, 16);
+                  face(g, paint(frame(side), 0xFFFFFF, 0.8f), 32, 16, 0, 32, 0, 16);
+                  face(g, paint(frame(side), 0xFFFFFF, 0.6f), 32, -16, 0, 32, 32, 32);
+                  if (overlay != null) {
+                      face(g, paint(frame(overlay), color, 0.8f), 32, 16, 0, 32, 0, 16);
+                      face(g, paint(frame(overlay), color, 0.6f), 32, -16, 0, 32, 32, 32);
+                  }
+                  g.dispose();
+                  return out;
+              }
+
+              private static BufferedImage paint(BufferedImage img, int color, float shade) {
+                  BufferedImage out = new BufferedImage(img.getWidth(), img.getHeight(), BufferedImage.TYPE_INT_ARGB);
+                  for (int y = 0; y < img.getHeight(); y++) {
+                      for (int x = 0; x < img.getWidth(); x++) {
+                          int p = img.getRGB(x, y);
+                          out.setRGB(x, y, p & 0xFF000000 | blend(0, multiply(p & 0xFFFFFF, color), shade));
+                      }
+                  }
+                  return out;
+              }
+
+              private static void face(Graphics2D g, BufferedImage img,
+                                       double ux, double uy, double vx, double vy, double x, double y) {
+                  double w = img.getWidth(), h = img.getHeight();
+                  g.drawImage(img, new AffineTransform(ux / w, uy / w, vx / h, vy / h, x, y), null);
+              }
+          }
+          EOF
+
+          cat > /tmp/patch18.py <<'PYEOF'
+          import pathlib, re, sys
+          ROOT = pathlib.Path('src/main/java/mixpacks')
+
+          def sub(name, old, new):
+              path = ROOT / name
+              text = path.read_text('utf-8')
+              pattern = r'\s+'.join(re.escape(t) for t in old.split())
+              text, n = re.subn(pattern, lambda m: new, text)
+              if n == 0:
+                  print('::error::Не найдено место в ' + name + ': ' + old[:80])
+                  sys.exit(1)
+              path.write_text(text, 'utf-8')
+
+          # Список для кнопки "Скачать"
+          catalog = (ROOT / 'CatalogScreen.java').read_text('utf-8')
+          slugs = []
+          for group in re.findall(r'ids:\[(.*?)\]', catalog):
+              slugs += re.findall(r'[\w.-]+', group)
+          slugs += 'fluorite-pvp clean-pvp-pack criticalpvp-allinone pvp-fundamentals short-swords-pack'.split()
+          slugs = list(dict.fromkeys(slugs))
+          if len(slugs) < 50:
+              print('::error::Подборки каталога не найдены')
+              sys.exit(1)
+          sub('Installer.java', '"@SLUGS@"', '"' + ' '.join(slugs) + '"')
+
+          # Убраны инструменты, небо и цвет неба
+          L = 'Library.java'
+          sub(L, '!cat.id().equals("bows") && !cat.id().equals("trident")',
+              '!List.of("bows", "trident", "tools", "sky").contains(cat.id())')
+          sub(L, 'list.addAll(Extras.CATEGORIES);', '''for (Category cat : Extras.CATEGORIES) {
+                      if (!cat.id().equals("x_sky")) list.add(cat);
+                  }''')
+          sub('Extras.java', 'sky = color(choice.get("x_sky"));', 'sky = NONE;')
+
+          # Талисманы: скины паков, они же в цвете талисмана
+          sub(L, 'if (t != null) names.add(COLOR);', '')
+          sub(L, 'return names;', '''if (t != null) {
+                      for (PackLibrary.Pack pack : PackLibrary.all()) {
+                          if (names.contains(pack.name()) && Art.flat(pack)) names.add("#t:" + pack.name());
+                      }
+                      names.add(COLOR);
+                  }
+                  if (category.id().equals("glint")) names.addAll(0, Art.GLINTS);
+                  return names;''')
+          sub(L, 'if (Extras.option(name)) return new PackLibrary.Pack(name, 0, Map.of());',
+              '''if (Extras.option(name)) return new PackLibrary.Pack(name, 0, Map.of());
+                  if (name.startsWith("#t:")) {
+                      return PackLibrary.get(name.substring(3)) == null ? null
+                              : new PackLibrary.Pack(name, 1, Map.of());
+                  }''')
+          sub(L, 'if (Generated.is(pack.name())) return',
+              '''if (pack.name().startsWith("#n:")) return Art.glintFiles(pack.name());
+                  if (Generated.is(pack.name())) return''')
+          sub(L, 'if (COLOR.equals(pack.name())) {', '''if (pack.name().startsWith("#t:")) {
+                          PackLibrary.Pack source = PackLibrary.get(pack.name().substring(3));
+                          Path original = source == null ? null : image(t, source);
+                          if (original == null) return files;
+                          png = Art.recolor(original, t.color());
+                      } else if (COLOR.equals(pack.name())) {''')
+          sub('Extras.java', 'name.startsWith("#g:")', 'name.startsWith("#g:") || name.startsWith("#n:")')
+
+          # Предпросмотр травы, блеска и Glow
+          sub('Extras.java', 'return glowPreview(option);',
+              'return Art.glowSword(option.isEmpty() ? 0xFFFFFF : color(option));')
+          sub('Previews.java', 'if (Extras.is(cat)) return Extras.preview(cat, pack.name());',
+              '''if (Extras.is(cat)) return Extras.preview(cat, pack.name());
+                  if (cat.id().equals("glint")) return Art.glint(pack);
+                  if (cat.id().equals("grass")) return Art.grass(pack);''')
+
+          S = 'MixScreen.java'
+          sub(S, 'size = h - 8 - 122;', 'size = h - 8 - 142;')
+          sub(S, 'if (button(c, "Каталог", sideX, line(4), half, HOVER, mx, my))',
+              '''if (button(c, Installer.label(), sideX, line(5), SIDE_W, accent, mx, my)) {
+                      tooltip = "Готика, броня, мечи, тотемы и индикация с Modrinth";
+                  }
+                  if (button(c, "Каталог", sideX, line(4), half, HOVER, mx, my))''')
+          sub(S, '} else if (in(mx, my, sideX, line(4), half, 17)) {',
+              '''} else if (in(mx, my, sideX, line(5), SIDE_W, 17)) {
+                      if (Installer.running()) {
+                          say("Уже качаю, можно играть");
+                      } else {
+                          say("Качаю в resourcepacks...");
+                          Installer.start(() -> {
+                              if (client == null || client.currentScreen != this) return;
+                              rescan();
+                              say("Паки скачаны");
+                          });
+                      }
+                  } else if (in(mx, my, sideX, line(4), half, 17)) {''')
+          sub(S, 'if (Extras.option(pack)) return Extras.title(pack);',
+              '''if (Extras.option(pack)) return Extras.title(pack);
+                  if (pack.startsWith("#t:")) return "Цвет: " + title(pack.substring(3));''')
+          sub(S, 'shorten(cat.title(), mw - 40)', 'shorten(label(cat), mw - 40)')
+          sub(S, 'private void randomMix() { if (loading) return;', '''private static String label(Category cat) {
+                  if (cat.id().equals("armor_netherite")) return "Незерит";
+                  return cat.id().equals("armor_diamond") ? "Алмаз" : cat.title();
+              }
+
+              /** Ставит на каждый талисман свой, непохожий на другие скин. */
+              private void talismanMix() {
+                  List<String> skins = new ArrayList<>();
+                  List<String> tinted = new ArrayList<>();
+                  for (String name : available.getOrDefault(category.id(), List.of())) {
+                      if (name.startsWith("#t:")) tinted.add(name);
+                      else if (!name.startsWith("#")) skins.add(name);
+                  }
+                  java.util.Collections.shuffle(skins, RANDOM);
+                  java.util.Collections.shuffle(tinted, RANDOM);
+                  remember();
+                  int i = 0;
+                  for (Library.Talisman t : Library.TALISMANS) {
+                      String name = i < skins.size() ? skins.get(i)
+                              : tinted.isEmpty() ? Library.COLOR : tinted.get(i % tinted.size());
+                      if (!available.getOrDefault(t.id(), List.of()).contains(name)) name = Library.COLOR;
+                      choice.put(t.id(), name);
+                      i++;
+                  }
+                  say(skins.size() < 8 ? "Мало тотемов, скачайте паки" : "Все талисманы теперь разные");
+              }
+
+              private void randomMix() {
+                  if (loading) return;
+                  if (Library.talisman(category) != null) {
+                      talismanMix();
+                      return;
+                  }''')
+          sub(S, 'tooltip = "Случайный микс";',
+              'tooltip = Library.talisman(category) != null'
+              ' ? "Разные скины на все талисманы" : "Случайный микс";')
+          sub(S, 'else tooltip = title(pack) + "  (ПКМ: весь пак)";',
+              'else tooltip = title(pack) + (Library.talisman(category) != null'
+              ' ? "  (ПКМ: всем талисманам)" : "  (ПКМ: весь пак)");')
+          sub(S, 'if (available.getOrDefault(cat.id(), List.of()).contains(pack)) {',
+              '''if (Library.talisman(category) != null && Library.talisman(cat) == null) continue;
+                      if (available.getOrDefault(cat.id(), List.of()).contains(pack)) {''')
+          PYEOF
+          python3 /tmp/patch18.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-1.8
+          path: build/libs/
