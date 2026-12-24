@@ -1,0 +1,850 @@
+name: MixPacks 1.4
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract14.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          path = pathlib.Path('.github/workflows/v13.yml')
+          text = path.read_text('utf-8') if path.exists() else ''
+          start = text.find('run: |\n')
+          end = text.rfind('- uses: actions/setup-java')
+          if start < 0 or end < 0 or 'Armor3D.java' not in text or 'MixPacks-1.3' not in text:
+              print('::error::Файл v13.yml не найден или вставлен не полностью')
+              sys.exit(1)
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare13.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract14.py
+          bash -e /tmp/prepare13.sh
+          sed -i "s/version = '1.3.0'/version = '1.4.0'/" build.gradle
+          sed -i 's/"version": "1.3.0"/"version": "1.4.0"/' src/main/resources/fabric.mod.json
+
+          cat > src/main/java/mixpacks/MixScreen.java <<'EOF'
+          package mixpacks;
+
+          import java.awt.image.BufferedImage;
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Deque;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+          import java.util.Objects;
+          import java.util.Random;
+          import java.util.concurrent.CompletableFuture;
+          import java.util.function.Consumer;
+          import javax.imageio.ImageIO;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.screen.ingame.InventoryScreen;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.client.render.RenderLayer;
+          import net.minecraft.client.texture.NativeImage;
+          import net.minecraft.client.texture.NativeImageBackedTexture;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.Items;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.Util;
+
+          public class MixScreen extends Screen {
+              private record Icon(Identifier id, int w, int h) {}
+              private record Row(String header, Category category, ItemStack item) {}
+
+              private static final int BACK = 0xF2121419, SIDE = 0xFF191C23, CARD = 0xFF232731;
+              private static final int HOVER = 0xFF303644, WHITE = 0xFFF2F4F8, GRAY = 0xFF9AA1B0, DARK = 0xFF101218;
+              private static final int CELL_H = 64, ROW = 17, SIDE_W = 112;
+              private static final int[] THEMES = {
+                      0xFF5B8CFF, 0xFF9D7BFF, 0xFFFF6B8B, 0xFFFF9A4D, 0xFF38C9A7, 0xFFE4C65A};
+              private static final List<Row> ROWS = rows();
+              private static final Random RANDOM = new Random();
+              private static int nextIcon;
+
+              private final Map<String, String> choice = MixConfig.get();
+              private final Deque<Map<String, String>> history = new ArrayDeque<>();
+              private final Map<String, Icon> icons = new HashMap<>();
+              private final Map<String, Float> glow = new HashMap<>();
+              private final List<String> options = new ArrayList<>();
+              private Map<String, List<String>> available = new HashMap<>();
+
+              private Category category = Library.CATEGORIES.get(0);
+              private TextFieldWidget search;
+              private String query = "", message = "", tooltip;
+              private boolean loading, favoritesOnly;
+              private int x, y, w, h, gridX, gridW, sideX, cellW, columns, scrollTarget, menuTarget, scanId;
+              private float scroll, menuScroll, step;
+              private long lastFrame, iconBudget, messageUntil;
+
+              public MixScreen() {
+                  super(Text.literal("MixPacks"));
+              }
+
+              // ---------- Список категорий ----------
+
+              private static List<Row> rows() {
+                  List<Row> rows = new ArrayList<>();
+                  rows.add(new Row("ТАЛИСМАНЫ", null, null));
+                  for (Library.Talisman t : Library.TALISMANS) add(rows, t.id(), null);
+                  add(rows, "totem", Items.TOTEM_OF_UNDYING);
+                  rows.add(new Row("БРОНЯ", null, null));
+                  add(rows, "armor_netherite", Items.NETHERITE_CHESTPLATE);
+                  add(rows, "armor_diamond", Items.DIAMOND_CHESTPLATE);
+                  add(rows, "elytra", Items.ELYTRA);
+                  rows.add(new Row("ОРУЖИЕ", null, null));
+                  add(rows, "swords", Items.NETHERITE_SWORD);
+                  add(rows, "mace", Items.MACE);
+                  add(rows, "bows", Items.BOW);
+                  add(rows, "trident", Items.TRIDENT);
+                  add(rows, "tools", Items.NETHERITE_PICKAXE);
+                  rows.add(new Row("ПРЕДМЕТЫ", null, null));
+                  add(rows, "charka", Items.ENCHANTED_GOLDEN_APPLE);
+                  add(rows, "gapple", Items.GOLDEN_APPLE);
+                  add(rows, "carrot", Items.GOLDEN_CARROT);
+                  add(rows, "chorus", Items.CHORUS_FRUIT);
+                  add(rows, "pearl", Items.ENDER_PEARL);
+                  add(rows, "exp", Items.EXPERIENCE_BOTTLE);
+                  rows.add(new Row("ВИД", null, null));
+                  add(rows, "glint", Items.ENCHANTED_BOOK);
+                  add(rows, "fire", Items.CAMPFIRE);
+                  add(rows, "inventory", Items.CHEST);
+                  add(rows, "hud", Items.APPLE);
+                  add(rows, "fonts", Items.WRITABLE_BOOK);
+                  add(rows, "particles", Items.FIREWORK_STAR);
+                  add(rows, "grass", Items.GRASS_BLOCK);
+                  add(rows, "sky", Items.CLOCK);
+                  return List.copyOf(rows);
+              }
+
+              private static void add(List<Row> rows, String id, Item item) {
+                  for (Category cat : Library.CATEGORIES) {
+                      if (cat.id().equals(id)) {
+                          rows.add(new Row(null, cat, item == null ? null : new ItemStack(item)));
+                      }
+                  }
+              }
+
+              @Override
+              protected void init() {
+                  w = Math.min(width - 12, 660);
+                  h = Math.min(height - 12, 370);
+                  x = (width - w) / 2;
+                  y = (height - h) / 2;
+                  gridX = x + SIDE_W + 14;
+                  sideX = x + w - SIDE_W - 6;
+                  gridW = sideX - gridX - 10;
+                  int sw = Math.min(130, gridW - 24);
+                  search = new TextFieldWidget(textRenderer, sideX - sw - 22, y + 10, sw - 12, 10, Text.literal("Поиск"));
+                  search.setDrawsBackground(false);
+                  search.setMaxLength(40);
+                  search.setPlaceholder(Text.literal("Поиск пака"));
+                  search.setText(query);
+                  search.setChangedListener(value -> {
+                      query = value;
+                      scrollTarget = 0;
+                      filter();
+                  });
+                  addSelectableChild(search);
+                  rescan();
+              }
+
+              /** Паки читаются в фоне, меню не зависает. */
+              private void rescan() {
+                  int id = ++scanId;
+                  loading = true;
+                  filter();
+                  CompletableFuture.supplyAsync(() -> {
+                      Map<String, List<String>> found = new HashMap<>();
+                      try {
+                          PackLibrary.scan();
+                          for (Category cat : Library.CATEGORIES) found.put(cat.id(), Library.available(cat));
+                      } catch (Exception e) {
+                          MixPacksClient.LOG.error("Не удалось прочитать паки", e);
+                      }
+                      return found;
+                  }).thenAccept(found -> MinecraftClient.getInstance().execute(() -> {
+                      if (id != scanId) return;
+                      available = found;
+                      loading = false;
+                      filter();
+                  }));
+              }
+
+              private void filter() {
+                  boolean wide = category.id().equals("fonts") || category.id().equals("inventory");
+                  columns = Math.max(1, gridW / (wide ? 126 : 66));
+                  cellW = gridW / columns;
+                  String q = query.trim().toLowerCase(Locale.ROOT);
+                  options.clear();
+                  List<String> rest = new ArrayList<>();
+                  if (!favoritesOnly && q.isEmpty()) options.add(null);
+                  for (String name : available.getOrDefault(category.id(), List.of())) {
+                      if (!title(name).toLowerCase(Locale.ROOT).contains(q)) continue;
+                      if (favorite(name)) options.add(name);
+                      else if (!favoritesOnly) rest.add(name);
+                  }
+                  options.addAll(rest);
+                  scrollTarget = clamp(scrollTarget, maxScroll());
+              }
+
+              private void open(Category value) {
+                  category = value;
+                  scroll = 0;
+                  scrollTarget = 0;
+                  filter();
+              }
+
+              // ---------- Выбор и настройки ----------
+
+              private int theme() {
+                  try {
+                      return Math.floorMod(Integer.parseInt(choice.getOrDefault("_theme", "0")), THEMES.length);
+                  } catch (NumberFormatException e) {
+                      return 0;
+                  }
+              }
+
+              private int accent() {
+                  Library.Talisman t = Library.talisman(category);
+                  return t != null ? 0xFF000000 | t.color() : THEMES[theme()];
+              }
+
+              private static int ink(int color) {
+                  int light = (color >> 16 & 255) * 3 + (color >> 8 & 255) * 6 + (color & 255);
+                  return light > 1250 ? DARK : WHITE;
+              }
+
+              private void saveMeta(Consumer<Map<String, String>> edit) {
+                  Map<String, String> saved = MixConfig.get();
+                  edit.accept(saved);
+                  edit.accept(choice);
+                  MixConfig.save(saved);
+              }
+
+              private boolean favorite(String pack) {
+                  return pack != null && choice.containsKey("_fav:" + pack);
+              }
+
+              private void toggleFavorite(String pack) {
+                  boolean remove = favorite(pack);
+                  saveMeta(map -> {
+                      if (remove) map.remove("_fav:" + pack);
+                      else map.put("_fav:" + pack, "1");
+                  });
+                  filter();
+              }
+
+              private Map<String, String> picks(Map<String, String> source) {
+                  Map<String, String> result = new HashMap<>(source);
+                  result.keySet().removeIf(key -> key.startsWith("_"));
+                  return result;
+              }
+
+              private void setPicks(Map<String, String> value) {
+                  choice.keySet().removeIf(key -> !key.startsWith("_"));
+                  choice.putAll(value);
+              }
+
+              private void remember() {
+                  history.push(picks(choice));
+                  if (history.size() > 30) history.removeLast();
+              }
+
+              private void undo() {
+                  if (history.isEmpty()) {
+                      say("Отменять нечего");
+                      return;
+                  }
+                  setPicks(history.pop());
+                  say("Отменено");
+              }
+
+              private int changes() {
+                  Map<String, String> saved = MixConfig.get();
+                  int count = 0;
+                  for (Category cat : Library.CATEGORIES) {
+                      if (!Objects.equals(choice.get(cat.id()), saved.get(cat.id()))) count++;
+                  }
+                  return count;
+              }
+
+              private boolean hasPreset(int n) {
+                  return choice.containsKey("_p" + n + ":_used");
+              }
+
+              private void preset(int n, boolean save) {
+                  String prefix = "_p" + n + ":";
+                  if (save) {
+                      Map<String, String> data = new HashMap<>();
+                      data.put(prefix + "_used", "1");
+                      picks(choice).forEach((key, value) -> data.put(prefix + key, value));
+                      saveMeta(map -> {
+                          map.keySet().removeIf(key -> key.startsWith(prefix));
+                          map.putAll(data);
+                      });
+                      say("Набор " + n + " сохранён");
+                  } else if (!hasPreset(n)) {
+                      say("Набор " + n + " пуст. Сохранить: правый клик");
+                  } else {
+                      Map<String, String> data = new HashMap<>();
+                      choice.forEach((key, value) -> {
+                          if (key.startsWith(prefix) && !key.equals(prefix + "_used")) {
+                              data.put(key.substring(prefix.length()), value);
+                          }
+                      });
+                      remember();
+                      setPicks(data);
+                      say("Набор " + n + " загружен");
+                  }
+              }
+
+              private void randomMix() {
+                  if (loading) return;
+                  remember();
+                  Map<String, String> mix = new HashMap<>();
+                  available.forEach((id, names) -> {
+                      if (!names.isEmpty()) mix.put(id, names.get(RANDOM.nextInt(names.size())));
+                  });
+                  setPicks(mix);
+                  say("Случайный микс готов");
+              }
+
+              private void applyEverywhere(String pack) {
+                  remember();
+                  int count = 0;
+                  for (Category cat : Library.CATEGORIES) {
+                      if (available.getOrDefault(cat.id(), List.of()).contains(pack)) {
+                          choice.put(cat.id(), pack);
+                          count++;
+                      }
+                  }
+                  say("Выбрано в категориях: " + count);
+              }
+
+              private void finish() {
+                  boolean changed = changes() > 0;
+                  if (changed) MixConfig.save(choice);
+                  close();
+                  if (changed && client != null) client.reloadResources();
+              }
+
+              private void say(String text) {
+                  message = text;
+                  messageUntil = Util.getMeasuringTimeMs() + 2500;
+              }
+
+              // ---------- Геометрия и фигуры ----------
+
+              private int top() { return y + 32; }
+              private int bottom() { return y + h - 8; }
+
+              private int maxScroll() {
+                  int rows = (options.size() + columns - 1) / columns;
+                  return Math.max(0, rows * CELL_H - (bottom() - top()));
+              }
+
+              private int maxMenu() {
+                  return Math.max(0, ROWS.size() * ROW - (bottom() - top()));
+              }
+
+              private static int clamp(int value, int max) {
+                  return Math.max(0, Math.min(max, value));
+              }
+
+              static boolean in(double mx, double my, int x, int y, int w, int h) {
+                  return mx >= x && mx < x + w && my >= y && my < y + h;
+              }
+
+              private static int mix(int a, int b, float t) {
+                  int result = 0;
+                  for (int shift = 24; shift >= 0; shift -= 8) {
+                      int from = a >>> shift & 255, to = b >>> shift & 255;
+                      result |= Math.round(from + (to - from) * t) << shift;
+                  }
+                  return result;
+              }
+
+              static void box(DrawContext c, int x, int y, int w, int h, int color) {
+                  round(c, x, y, w, h, 4, color);
+              }
+
+              /** Скругление считается в настоящих пикселях экрана, поэтому край гладкий. */
+              private static void round(DrawContext c, int x, int y, int w, int h, int radius, int color) {
+                  int f = Math.max(1, (int) MinecraftClient.getInstance().getWindow().getScaleFactor());
+                  int r = Math.min(radius, Math.min(w, h) / 2) * f;
+                  int left = x * f, up = y * f, right = (x + w) * f, down = (y + h) * f;
+                  c.getMatrices().push();
+                  c.getMatrices().scale(1f / f, 1f / f, 1f);
+                  int from = 0;
+                  while (from < r) {
+                      int inset = inset(r, from), to = from + 1;
+                      while (to < r && inset(r, to) == inset) to++;
+                      c.fill(left + inset, up + from, right - inset, up + to, color);
+                      c.fill(left + inset, down - to, right - inset, down - from, color);
+                      from = to;
+                  }
+                  c.fill(left, up + r, right, down - r, color);
+                  c.getMatrices().pop();
+              }
+
+              private static int inset(int r, int line) {
+                  float d = r - line - 0.5f;
+                  return r - Math.round((float) Math.sqrt(r * r - d * d));
+              }
+
+              private float animate(String key, boolean on) {
+                  float value = glow.getOrDefault(key, 0f);
+                  value += ((on ? 1f : 0f) - value) * step;
+                  glow.put(key, value);
+                  return value;
+              }
+
+              private void text(DrawContext c, String s, int tx, int ty, int color) {
+                  c.drawText(textRenderer, s, tx, ty, color, false);
+              }
+
+              private void center(DrawContext c, String s, int cx, int ty, int color) {
+                  text(c, s, cx - textRenderer.getWidth(s) / 2, ty, color);
+              }
+
+              private String shorten(String s, int max) {
+                  if (textRenderer.getWidth(s) <= max) return s;
+                  return textRenderer.trimToWidth(s, Math.max(0, max - textRenderer.getWidth("..."))) + "...";
+              }
+
+              private static String title(String pack) {
+                  if (pack == null) return "Стандарт";
+                  if (pack.equals(Library.COLOR)) return "Свой цвет";
+                  return pack.toLowerCase(Locale.ROOT).endsWith(".zip")
+                          ? pack.substring(0, pack.length() - 4) : pack;
+              }
+
+              private void scrollbar(DrawContext c, int bx, float value, int max) {
+                  if (max <= 0) return;
+                  int view = bottom() - top();
+                  int size = Math.max(18, view * view / (view + max));
+                  int by = top() + Math.round((view - size) * Math.min(1f, value / max));
+                  round(c, bx, by, 3, size, 1, HOVER);
+              }
+
+              // ---------- Экран ----------
+
+              @Override
+              public void render(DrawContext c, int mx, int my, float delta) {
+                  super.render(c, mx, my, delta);
+                  long now = Util.getMeasuringTimeMs();
+                  float ms = lastFrame == 0 ? 16 : Math.min(100, now - lastFrame);
+                  lastFrame = now;
+                  step = 1f - (float) Math.exp(-ms / 55f);
+                  scroll += (scrollTarget - scroll) * step;
+                  menuScroll += (menuTarget - menuScroll) * step;
+                  iconBudget = System.nanoTime() + 4_000_000L;
+                  if (icons.size() > 700) clearIcons();
+                  tooltip = null;
+
+                  int accent = accent();
+                  round(c, x, y, w, h, 8, BACK);
+                  header(c, mx, my, delta, accent);
+                  menu(c, mx, my, accent);
+                  String hovered = grid(c, mx, my, accent);
+                  stage(c, mx, my, accent, hovered);
+
+                  if (now < messageUntil) {
+                      int mw = textRenderer.getWidth(message) + 20;
+                      round(c, gridX + gridW / 2 - mw / 2, y + h - 32, mw, 20, 6, WHITE);
+                      center(c, message, gridX + gridW / 2, y + h - 26, DARK);
+                  }
+                  if (tooltip != null) c.drawTooltip(textRenderer, Text.literal(tooltip), mx, my);
+              }
+
+              private void header(DrawContext c, int mx, int my, float delta, int accent) {
+                  if (in(mx, my, x + 8, y + 7, 90, 18)) tooltip = "Сменить цвет меню";
+                  round(c, x + 9, y + 8, 7, 7, 2, accent);
+                  round(c, x + 18, y + 8, 7, 7, 2, HOVER);
+                  round(c, x + 9, y + 17, 7, 7, 2, HOVER);
+                  round(c, x + 18, y + 17, 7, 7, 2, accent);
+                  text(c, "MixPacks", x + 32, y + 12, WHITE);
+
+                  int left = search.getX() - 6;
+                  round(c, left, y + 6, search.getWidth() + 12, 18, 6, SIDE);
+                  search.render(c, mx, my, delta);
+                  int star = left + search.getWidth() + 15;
+                  boolean hover = in(mx, my, star, y + 6, 18, 18);
+                  round(c, star, y + 6, 18, 18, 6, favoritesOnly ? accent : hover ? HOVER : SIDE);
+                  center(c, "★", star + 9, y + 11, favoritesOnly ? ink(accent) : GRAY);
+                  if (hover) tooltip = favoritesOnly ? "Показать все паки" : "Только избранное";
+                  text(c, shorten(category.title(), Math.max(0, left - gridX - 6)), gridX, y + 12, WHITE);
+              }
+
+              private void menu(DrawContext c, int mx, int my, int accent) {
+                  int mw = SIDE_W;
+                  round(c, x + 6, top() - 2, mw, bottom() - top() + 4, 6, SIDE);
+                  boolean inside = my >= top() && my < bottom();
+                  c.enableScissor(x + 6, top(), x + 6 + mw, bottom());
+                  for (int i = 0; i < ROWS.size(); i++) {
+                      Row row = ROWS.get(i);
+                      int ry = top() + i * ROW - Math.round(menuScroll);
+                      if (ry + ROW < top() || ry > bottom()) continue;
+                      if (row.header() != null) {
+                          text(c, row.header(), x + 13, ry + 6, 0xFF656C7B);
+                          continue;
+                      }
+                      Category cat = row.category();
+                      Library.Talisman t = Library.talisman(cat);
+                      boolean active = cat == category;
+                      float a = animate("m" + cat.id(), !active && inside && in(mx, my, x + 9, ry, mw - 6, ROW - 1));
+                      if (active) round(c, x + 9, ry, mw - 10, ROW - 1, 5, accent);
+                      else if (a > 0.03f) round(c, x + 9, ry, mw - 10, ROW - 1, 5, mix(SIDE, HOVER, a));
+                      if (t != null) {
+                          round(c, x + 15, ry + 4, 8, 8, 3, active ? ink(accent) : 0xFF000000 | t.color());
+                      } else if (row.item() != null) {
+                          c.getMatrices().push();
+                          c.getMatrices().translate(x + 13f, ry + 2f, 0f);
+                          c.getMatrices().scale(0.75f, 0.75f, 0.75f);
+                          c.drawItem(row.item(), 0, 0);
+                          c.getMatrices().pop();
+                      }
+                      text(c, shorten(cat.title(), mw - 40), x + 28, ry + 4,
+                              active ? ink(accent) : mix(GRAY, WHITE, a));
+                      if (choice.containsKey(cat.id())) {
+                          round(c, x + mw - 7, ry + 6, 4, 4, 2, active ? ink(accent) : THEMES[theme()]);
+                      }
+                  }
+                  c.disableScissor();
+                  scrollbar(c, x + mw + 8, menuScroll, maxMenu());
+              }
+
+              /** Возвращает пак под курсором, "" для стандарта, null если курсор не на карточке. */
+              private String grid(DrawContext c, int mx, int my, int accent) {
+                  String hovered = null;
+                  String current = choice.get(category.id());
+                  boolean armor = category.id().startsWith("armor_");
+                  boolean inside = my >= top() && my < bottom();
+                  if (loading || options.isEmpty()) {
+                      String info = loading ? "Читаю паки..." : favoritesOnly ? "Нажмите ★ на карточке пака" : "Ничего не найдено";
+                      center(c, shorten(info, gridW), gridX + gridW / 2, y + h / 2, GRAY);
+                      return null;
+                  }
+                  c.enableScissor(gridX, top(), gridX + gridW, bottom());
+                  for (int i = 0; i < options.size(); i++) {
+                      int cx = gridX + (i % columns) * cellW;
+                      int cy = top() + (i / columns) * CELL_H - Math.round(scroll);
+                      if (cy + CELL_H < top() || cy > bottom()) continue;
+                      int cw = cellW - 5, ch = CELL_H - 5, middle = cx + cw / 2;
+                      String pack = options.get(i);
+                      boolean hover = inside && in(mx, my, cx, cy, cw, ch);
+                      boolean active = Objects.equals(pack, current);
+                      float a = animate("c" + pack, hover);
+                      if (active) {
+                          round(c, cx, cy, cw, ch, 7, accent);
+                          round(c, cx + 1, cy + 1, cw - 2, ch - 2, 6, mix(CARD, accent, 0.28f));
+                      } else {
+                          round(c, cx, cy, cw, ch, 7, mix(CARD, HOVER, a));
+                      }
+                      drawIcon(c, pack, middle, cy + 24 - Math.round(a * 2), cw - 10, armor ? 44 : 30 + Math.round(a * 4));
+                      center(c, shorten(title(pack), cw - 8), middle, cy + ch - 12, active || hover ? WHITE : GRAY);
+                      boolean onStar = hover && in(mx, my, cx + cw - 13, cy + 2, 12, 12);
+                      if (pack != null && (hover || favorite(pack))) {
+                          text(c, "★", cx + cw - 11, cy + 4, favorite(pack) ? 0xFFFFC94D : onStar ? WHITE : GRAY);
+                      }
+                      if (hover) {
+                          hovered = pack == null ? "" : pack;
+                          if (onStar && pack != null) tooltip = favorite(pack) ? "Убрать из избранного" : "В избранное";
+                          else if (pack == null) tooltip = "Обычный вид";
+                          else if (pack.equals(Library.COLOR)) tooltip = "Свой цвет  (ПКМ: всем талисманам)";
+                          else tooltip = title(pack) + "  (ПКМ: весь пак)";
+                      }
+                  }
+                  c.disableScissor();
+                  scrollbar(c, gridX + gridW + 3, scroll, maxScroll());
+                  if (options.size() == 1 && options.get(0) == null) {
+                      center(c, shorten("Паков пока нет, откройте каталог", gridW), gridX + gridW / 2, top() + CELL_H + 16, GRAY);
+                  }
+                  return hovered;
+              }
+
+              private void stage(DrawContext c, int mx, int my, int accent, String hovered) {
+                  String shown = hovered == null ? choice.get(category.id()) : hovered.isEmpty() ? null : hovered;
+                  int middle = sideX + SIDE_W / 2;
+                  int up = y + 8, size = h - 8 - 122;
+                  round(c, sideX, up, SIDE_W, size, 7, mix(SIDE, accent, 0.16f));
+                  round(c, sideX + 16, up + size - 9, SIDE_W - 32, 4, 2, mix(SIDE, accent, 0.45f));
+                  if (!loading) {
+                      if (category.id().startsWith("armor_")) {
+                          drawArmor(c, shown, middle, up + size / 2 - 2, Math.min(size - 12, 134));
+                      } else if (client != null && client.player != null) {
+                          InventoryScreen.drawEntity(c, sideX + 4, up + 4, sideX + 54, up + size - 6,
+                                  Math.min(46, Math.round(size * 0.4f)), 0.0625f, mx, my, client.player);
+                          drawIcon(c, shown, sideX + 80, up + size / 2, 50, 50);
+                      } else {
+                          drawIcon(c, shown, middle, up + size / 2, 90, 60);
+                      }
+                  }
+                  center(c, shorten(title(shown), SIDE_W - 6), middle, up + size + 5, WHITE);
+
+                  int half = SIDE_W / 2 - 2, third = (SIDE_W - 8) / 3;
+                  if (button(c, "Каталог паков", sideX, line(4), SIDE_W, HOVER, mx, my)) tooltip = "Найти и скачать паки";
+                  for (int n = 1; n <= 3; n++) {
+                      if (button(c, "№" + n, sideX + (n - 1) * (third + 4), line(3), third,
+                              hasPreset(n) ? mix(SIDE, accent, 0.45f) : SIDE, mx, my)) {
+                          tooltip = "ЛКМ загрузить набор, ПКМ сохранить";
+                      }
+                  }
+                  if (button(c, "Микс", sideX, line(2), half, SIDE, mx, my)) tooltip = "Случайный микс";
+                  if (button(c, "Отмена", sideX + half + 4, line(2), half, SIDE, mx, my)) tooltip = "Ctrl+Z";
+                  if (button(c, "Сброс", sideX, line(1), half, SIDE, mx, my)) tooltip = "Вернуть обычный вид";
+                  if (button(c, "Папка", sideX + half + 4, line(1), half, SIDE, mx, my)) tooltip = "Открыть resourcepacks";
+                  int changes = changes();
+                  button(c, changes == 0 ? "Закрыть" : "Применить (" + changes + ")", sideX, line(0), SIDE_W,
+                          changes == 0 ? HOVER : accent, mx, my);
+              }
+
+              private int line(int fromBottom) {
+                  return y + h - 26 - fromBottom * 20;
+              }
+
+              private boolean button(DrawContext c, String label, int bx, int by, int bw, int color, int mx, int my) {
+                  boolean hover = in(mx, my, bx, by, bw, 17);
+                  float a = animate("b" + bx + ":" + by, hover);
+                  round(c, bx, by, bw, 17, 6, mix(color, 0xFFFFFFFF, a * 0.16f));
+                  center(c, shorten(label, bw - 4), bx + bw / 2, by + 5, ink(color));
+                  return hover;
+              }
+
+              // ---------- Картинки ----------
+
+              private void draw(DrawContext c, Icon icon, int cx, int cy, int maxW, int maxH) {
+                  float scale = Math.min((float) maxW / icon.w(), (float) maxH / icon.h());
+                  int dw = Math.max(1, Math.round(icon.w() * scale));
+                  int dh = Math.max(1, Math.round(icon.h() * scale));
+                  c.drawTexture(RenderLayer::getGuiTextured, icon.id(), cx - dw / 2, cy - dh / 2, 0f, 0f,
+                          dw, dh, icon.w(), icon.h(), icon.w(), icon.h());
+              }
+
+              private void drawIcon(DrawContext c, String pack, int cx, int cy, int maxW, int maxH) {
+                  String key = category.id() + "|" + pack;
+                  if (!icons.containsKey(key)) {
+                      if (System.nanoTime() > iconBudget) return;
+                      icons.put(key, load(pack, -1));
+                  }
+                  Icon icon = icons.get(key);
+                  if (icon == null) center(c, pack == null ? "—" : "?", cx, cy - 4, GRAY);
+                  else draw(c, icon, cx, cy, maxW, maxH);
+              }
+
+              private void drawArmor(DrawContext c, String pack, int cx, int cy, int size) {
+                  int now = (int) (Util.getMeasuringTimeMs() / 90 % 24);
+                  String base = "3d|" + category.id() + "|" + pack + "|";
+                  if (!icons.containsKey(base + now) && System.nanoTime() <= iconBudget) {
+                      icons.put(base + now, load(pack, now));
+                  }
+                  Icon icon = null;
+                  for (int i = 0; i < 24 && icon == null; i++) {
+                      icon = icons.get(base + Math.floorMod(now - i, 24));
+                  }
+                  if (icon == null) drawIcon(c, pack, cx, cy, SIDE_W - 10, size);
+                  else draw(c, icon, cx, cy, SIDE_W - 6, size);
+              }
+
+              /** frame меньше нуля: обычная картинка, иначе кадр вращения брони. */
+              private Icon load(String name, int frame) {
+                  PackLibrary.Pack pack = name == null ? Library.VANILLA : Library.get(name);
+                  if (pack == null || client == null) return null;
+                  try {
+                      BufferedImage image = frame < 0 ? Previews.make(category, pack)
+                              : Previews.armor(pack, category.id().substring(6),
+                                      name == null, (float) (frame * Math.PI / 12));
+                      if (image == null) return null;
+                      ByteArrayOutputStream png = new ByteArrayOutputStream();
+                      ImageIO.write(image, "png", png);
+                      NativeImage texture = NativeImage.read(new ByteArrayInputStream(png.toByteArray()));
+                      Identifier id = Identifier.of("mixpacks", "icon/" + nextIcon++);
+                      client.getTextureManager().registerTexture(id, new NativeImageBackedTexture(texture));
+                      return new Icon(id, image.getWidth(), image.getHeight());
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Предпросмотр {}: {}", name, e.toString());
+                      return null;
+                  }
+              }
+
+              private void clearIcons() {
+                  if (client != null) {
+                      for (Icon icon : icons.values()) {
+                          if (icon != null) client.getTextureManager().destroyTexture(icon.id());
+                      }
+                  }
+                  icons.clear();
+              }
+
+              // ---------- Управление ----------
+
+              @Override
+              public boolean mouseClicked(double mx, double my, int button) {
+                  if (super.mouseClicked(mx, my, button)) return true;
+                  setFocused(null);
+                  if (button != 0 && button != 1) return false;
+                  boolean right = button == 1;
+                  int half = SIDE_W / 2 - 2, third = (SIDE_W - 8) / 3;
+                  for (int n = 1; n <= 3; n++) {
+                      if (in(mx, my, sideX + (n - 1) * (third + 4), line(3), third, 17)) {
+                          preset(n, right);
+                          return true;
+                      }
+                  }
+                  if (!right && clickButton(mx, my, half)) return true;
+                  if (my < top() || my >= bottom()) return false;
+                  for (int i = 0; i < ROWS.size(); i++) {
+                      Row row = ROWS.get(i);
+                      if (row.category() != null
+                              && in(mx, my, x + 9, top() + i * ROW - Math.round(menuScroll), SIDE_W - 10, ROW - 1)) {
+                          open(row.category());
+                          return true;
+                      }
+                  }
+                  if (loading) return false;
+                  for (int i = 0; i < options.size(); i++) {
+                      int cx = gridX + (i % columns) * cellW;
+                      int cy = top() + (i / columns) * CELL_H - Math.round(scroll);
+                      if (!in(mx, my, cx, cy, cellW - 5, CELL_H - 5)) continue;
+                      String pack = options.get(i);
+                      if (pack != null && !right && in(mx, my, cx + cellW - 18, cy + 2, 12, 12)) {
+                          toggleFavorite(pack);
+                      } else if (pack != null && right) {
+                          applyEverywhere(pack);
+                      } else if (!Objects.equals(pack, choice.get(category.id()))) {
+                          remember();
+                          if (pack == null) choice.remove(category.id());
+                          else choice.put(category.id(), pack);
+                      }
+                      return true;
+                  }
+                  return false;
+              }
+
+              private boolean clickButton(double mx, double my, int half) {
+                  if (in(mx, my, x + 8, y + 7, 90, 18)) {
+                      String next = String.valueOf((theme() + 1) % THEMES.length);
+                      saveMeta(map -> map.put("_theme", next));
+                      if (Library.talisman(category) != null) say("Цвет сменён для остальных разделов");
+                  } else if (in(mx, my, search.getX() + search.getWidth() + 9, y + 6, 18, 18)) {
+                      favoritesOnly = !favoritesOnly;
+                      scrollTarget = 0;
+                      filter();
+                  } else if (in(mx, my, sideX, line(4), SIDE_W, 17)) {
+                      if (client != null) client.setScreen(new CatalogScreen(this, THEMES[theme()]));
+                  } else if (in(mx, my, sideX, line(2), half, 17)) {
+                      randomMix();
+                  } else if (in(mx, my, sideX + half + 4, line(2), half, 17)) {
+                      undo();
+                  } else if (in(mx, my, sideX, line(1), half, 17)) {
+                      remember();
+                      setPicks(Map.of());
+                      say("Сброшено. Вернуть: Отмена");
+                  } else if (in(mx, my, sideX + half + 4, line(1), half, 17)) {
+                      Util.getOperatingSystem().open(PackLibrary.folder().toUri());
+                  } else if (in(mx, my, sideX, line(0), SIDE_W, 17)) {
+                      finish();
+                  } else {
+                      return false;
+                  }
+                  return true;
+              }
+
+              @Override
+              public boolean keyPressed(int key, int scan, int modifiers) {
+                  if (!search.isFocused()) {
+                      if (key == 90 && hasControlDown()) {
+                          undo();
+                          return true;
+                      }
+                      if (key == 257 || key == 335) {
+                          finish();
+                          return true;
+                      }
+                      if (key == 264 || key == 265) {
+                          move(key == 264 ? 1 : -1);
+                          return true;
+                      }
+                  }
+                  return super.keyPressed(key, scan, modifiers);
+              }
+
+              private void move(int direction) {
+                  int index = 0;
+                  for (int i = 0; i < ROWS.size(); i++) {
+                      if (ROWS.get(i).category() == category) index = i;
+                  }
+                  do {
+                      index = Math.floorMod(index + direction, ROWS.size());
+                  } while (ROWS.get(index).category() == null);
+                  open(ROWS.get(index).category());
+                  int view = bottom() - top();
+                  if (index * ROW < menuTarget) menuTarget = index * ROW;
+                  if ((index + 1) * ROW > menuTarget + view) menuTarget = (index + 1) * ROW - view;
+                  menuTarget = clamp(menuTarget, maxMenu());
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double dx, double dy) {
+                  if (mx < gridX) menuTarget = clamp(menuTarget - (int) (dy * ROW * 2), maxMenu());
+                  else scrollTarget = clamp(scrollTarget - (int) (dy * CELL_H), maxScroll());
+                  return true;
+              }
+
+              @Override
+              public void onFilesDropped(List<Path> paths) {
+                  int added = 0, skipped = 0;
+                  for (Path path : paths) {
+                      String name = path.getFileName().toString();
+                      Path target = PackLibrary.folder().resolve(name);
+                      if (!name.toLowerCase(Locale.ROOT).endsWith(".zip") || Files.exists(target)) {
+                          skipped++;
+                          continue;
+                      }
+                      try {
+                          Files.createDirectories(PackLibrary.folder());
+                          Files.copy(path, target);
+                          added++;
+                      } catch (Exception e) {
+                          skipped++;
+                          MixPacksClient.LOG.warn("Не удалось скопировать {}: {}", name, e.toString());
+                      }
+                  }
+                  rescan();
+                  say("Добавлено: " + added + (skipped > 0 ? ", пропущено: " + skipped : ""));
+              }
+
+              @Override
+              public void removed() {
+                  clearIcons();
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-1.4
+          path: build/libs/
