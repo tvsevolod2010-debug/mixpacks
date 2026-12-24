@@ -1,0 +1,47 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fix folders
+        run: |
+          J=/tmp/fixed/src/main/java/mixpacks
+          R=/tmp/fixed/src/main/resources
+          mkdir -p "$J/mixin" "$R"
+          find src -name '*.java' ! -name 'ResourceManagerMixin.java' -exec cp {} "$J/" \;
+          find src -name 'ResourceManagerMixin.java' -exec cp {} "$J/mixin/" \;
+          find src -name 'mixpacks.mixins.json' -exec cp {} "$R/" \;
+          cat > "$R/fabric.mod.json" <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "mixpacks",
+            "version": "1.0.0",
+            "name": "MixPacks",
+            "environment": "client",
+            "entrypoints": { "client": ["mixpacks.MixPacksClient"] },
+            "mixins": ["mixpacks.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.16.9",
+              "minecraft": "1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+          rm -rf src
+          mv /tmp/fixed/src src
+          find . -type f -not -path './.git/*'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks
+          path: build/libs/
