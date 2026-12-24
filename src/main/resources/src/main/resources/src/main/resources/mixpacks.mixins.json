@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "mixpacks.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["ResourceManagerMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
