@@ -1,0 +1,289 @@
+name: MixPacks 1.9
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract19.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          path = pathlib.Path('.github/workflows/v18.yml')
+          text = path.read_text('utf-8') if path.exists() else ''
+          start = text.find('run: |\n')
+          end = text.rfind('- uses: actions/setup-java')
+          if start < 0 or end < 0 or 'MixPacks-1.8' not in text:
+              print('::error::Файл v18.yml не найден или вставлен не полностью')
+              sys.exit(1)
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare18.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract19.py
+          bash -e /tmp/prepare18.sh
+          sed -i "s/version = '1.8.0'/version = '1.9.0'/" build.gradle
+          sed -i 's/"version": "1.8.0"/"version": "1.9.0"/' src/main/resources/fabric.mod.json
+
+          cat > /tmp/Installer.java <<'EOF'
+          package mixpacks;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.net.URI;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.StandardCopyOption;
+          import java.nio.file.StandardOpenOption;
+          import java.security.MessageDigest;
+          import java.time.Duration;
+          import java.util.HexFormat;
+          import java.util.Locale;
+          import java.util.concurrent.CompletableFuture;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+          import java.util.concurrent.TimeoutException;
+          import java.util.concurrent.atomic.AtomicInteger;
+          import java.util.concurrent.atomic.AtomicLong;
+          import java.util.zip.ZipFile;
+          import net.minecraft.client.MinecraftClient;
+
+          /** Скачивает все подборки с Modrinth по нажатию кнопки. */
+          public final class Installer {
+              private static final String[] SLUGS = "@SLUGS@".split(" ");
+              private static final AtomicInteger DONE = new AtomicInteger();
+              private static final AtomicInteger FAILED = new AtomicInteger();
+              private static final AtomicInteger MISSING = new AtomicInteger();
+              private static final AtomicLong BYTES = new AtomicLong();
+              private static final HttpClient HTTP = HttpClient.newBuilder()
+                      .followRedirects(HttpClient.Redirect.NORMAL)
+                      .connectTimeout(Duration.ofSeconds(15)).build();
+              private static volatile boolean running, finished;
+
+              private Installer() {}
+
+              public static boolean running() {
+                  return running;
+              }
+
+              public static String label() {
+                  if (running) {
+                      return "Качаю " + DONE.get() + "/" + SLUGS.length + " " + BYTES.get() / 1048576 + " МБ";
+                  }
+                  if (finished) {
+                      if (FAILED.get() > 0) return "Ошибок: " + FAILED.get() + ", ещё раз";
+                      return MISSING.get() > 0 ? "Готово (нет: " + MISSING.get() + ")" : "Паки готовы";
+                  }
+                  return "Скачать " + SLUGS.length + " паков";
+              }
+
+              public static void start(Runnable after) {
+                  if (running) return;
+                  running = true;
+                  finished = false;
+                  DONE.set(0);
+                  FAILED.set(0);
+                  MISSING.set(0);
+                  BYTES.set(0);
+                  ExecutorService pool = Executors.newFixedThreadPool(4, task -> {
+                      Thread thread = new Thread(task, "MixPacks download");
+                      thread.setDaemon(true);
+                      return thread;
+                  });
+                  for (String slug : SLUGS) {
+                      pool.submit(() -> {
+                          try {
+                              if (!install(slug)) {
+                                  MISSING.incrementAndGet();
+                                  MixPacksClient.LOG.info("Нет пака под 1.21.4: {}", slug);
+                              }
+                          } catch (Throwable e) {
+                              FAILED.incrementAndGet();
+                              MixPacksClient.LOG.warn("Скачивание {}: {}", slug, e.toString());
+                          } finally {
+                              if (DONE.incrementAndGet() == SLUGS.length) {
+                                  finished = true;
+                                  running = false;
+                                  MinecraftClient.getInstance().execute(after);
+                              }
+                          }
+                      });
+                  }
+                  pool.shutdown();
+              }
+
+              private static HttpRequest request(String url) {
+                  return HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(60))
+                          .header("User-Agent", "MixPacks/1.9.0 (Minecraft Fabric mod)").build();
+              }
+
+              private static JsonArray versions(String slug) throws Exception {
+                  String url = "https://api.modrinth.com/v2/project/" + slug
+                          + "/version?game_versions=%5B%221.21.4%22%5D";
+                  for (int attempt = 0; ; attempt++) {
+                      CompletableFuture<HttpResponse<String>> future =
+                              HTTP.sendAsync(request(url), HttpResponse.BodyHandlers.ofString());
+                      HttpResponse<String> r;
+                      try {
+                          r = future.get(60, TimeUnit.SECONDS);
+                      } catch (Exception e) {
+                          future.cancel(true);
+                          if (attempt >= 2) throw e;
+                          Thread.sleep(2_000);
+                          continue;
+                      }
+                      if (r.statusCode() == 200) return JsonParser.parseString(r.body()).getAsJsonArray();
+                      if (r.statusCode() == 404) return new JsonArray();
+                      if (r.statusCode() != 429 || attempt >= 3) {
+                          throw new IOException("код " + r.statusCode());
+                      }
+                      Thread.sleep(20_000);
+                  }
+              }
+
+              /** Сначала свежий релиз, если его нет, то бета или альфа. */
+              private static JsonObject pick(JsonArray versions) {
+                  JsonObject fallback = null;
+                  for (JsonElement el : versions) {
+                      JsonObject version = el.getAsJsonObject();
+                      JsonObject file = zip(version.getAsJsonArray("files"));
+                      if (file == null) continue;
+                      if ("release".equals(version.get("version_type").getAsString())) return file;
+                      if (fallback == null) fallback = file;
+                  }
+                  return fallback;
+              }
+
+              private static JsonObject zip(JsonArray files) {
+                  JsonObject found = null;
+                  for (JsonElement el : files) {
+                      JsonObject file = el.getAsJsonObject();
+                      if (!file.get("url").getAsString().startsWith("https://cdn.modrinth.com/")) continue;
+                      if (!file.get("filename").getAsString().toLowerCase(Locale.ROOT).endsWith(".zip")) continue;
+                      if (file.get("primary").getAsBoolean()) return file;
+                      if (found == null) found = file;
+                  }
+                  return found;
+              }
+
+              /** false означает, что пака под эту версию игры нет. */
+              private static boolean install(String slug) throws Exception {
+                  JsonObject file = pick(versions(slug));
+                  if (file == null) return false;
+                  String name = file.get("filename").getAsString().replaceAll("[\\\\/:*?\"<>|]", "_");
+                  long size = file.get("size").getAsLong();
+                  Path folder = PackLibrary.folder();
+                  Files.createDirectories(folder);
+                  Path target = folder.resolve(name);
+                  if (Files.exists(target) && (Files.size(target) == size || opens(target))) return true;
+
+                  Path part = folder.resolve("mixpacks-" + slug + ".part");
+                  try {
+                      for (int attempt = 1; ; attempt++) {
+                          try {
+                              download(file.get("url").getAsString(), part);
+                              String hash = file.getAsJsonObject("hashes").get("sha512").getAsString();
+                              if (!hash.equalsIgnoreCase(sha512(part))) throw new IOException("файл повреждён");
+                              break;
+                          } catch (Exception e) {
+                              if (attempt >= 3) throw e;
+                              Thread.sleep(3_000);
+                          }
+                      }
+                      Files.move(part, target, StandardCopyOption.REPLACE_EXISTING);
+                      BYTES.addAndGet(size);
+                      return true;
+                  } finally {
+                      try {
+                          Files.deleteIfExists(part);
+                      } catch (IOException ignored) {
+                          // Файл ещё занят, его перезапишет следующая загрузка
+                      }
+                  }
+              }
+
+              /** Обрывает загрузку, если за 30 секунд не пришло ни байта. */
+              private static void download(String url, Path part) throws Exception {
+                  CompletableFuture<HttpResponse<Path>> future = HTTP.sendAsync(request(url),
+                          HttpResponse.BodyHandlers.ofFile(part, StandardOpenOption.CREATE,
+                                  StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING));
+                  long last = -1;
+                  while (true) {
+                      try {
+                          int code = future.get(30, TimeUnit.SECONDS).statusCode();
+                          if (code != 200) throw new IOException("код " + code);
+                          return;
+                      } catch (TimeoutException e) {
+                          long now = Files.exists(part) ? Files.size(part) : 0;
+                          if (now == last || now == 0) {
+                              future.cancel(true);
+                              throw new IOException("загрузка зависла");
+                          }
+                          last = now;
+                      }
+                  }
+              }
+
+              private static boolean opens(Path path) {
+                  try (ZipFile zip = new ZipFile(path.toFile())) {
+                      return zip.size() > 0;
+                  } catch (IOException e) {
+                      return false;
+                  }
+              }
+
+              private static String sha512(Path path) throws Exception {
+                  MessageDigest digest = MessageDigest.getInstance("SHA-512");
+                  try (InputStream in = Files.newInputStream(path)) {
+                      byte[] buffer = new byte[65536];
+                      for (int n; (n = in.read(buffer)) > 0; ) digest.update(buffer, 0, n);
+                  }
+                  return HexFormat.of().formatHex(digest.digest());
+              }
+          }
+          EOF
+
+          cat > /tmp/patch19.py <<'PYEOF'
+          import pathlib, re, sys
+          ROOT = pathlib.Path('src/main/java/mixpacks')
+
+          # Новый загрузчик со старым списком паков
+          path = ROOT / 'Installer.java'
+          found = re.search(r'SLUGS = "([^"]+)"', path.read_text('utf-8'))
+          if not found or '@' in found.group(1):
+              print('::error::Список паков в Installer.java не найден')
+              sys.exit(1)
+          code = pathlib.Path('/tmp/Installer.java').read_text('utf-8')
+          path.write_text(code.replace('@SLUGS@', found.group(1)), 'utf-8')
+
+          # Новые цвета блеска
+          path = ROOT / 'Art.java'
+          code = path.read_text('utf-8')
+          old = '"#n:7A0012:Кровавый"'
+          if old not in code:
+              print('::error::Цвета блеска в Art.java не найдены')
+              sys.exit(1)
+          new = old + ''', "#n:A8FF00:Лаймовый", "#n:7FDBFF:Ледяной",
+                      "#n:C8A2FF:Лавандовый", "#n:FF7F6E:Коралловый", "#n:4B2BFF:Индиго"'''
+          path.write_text(code.replace(old, new), 'utf-8')
+          PYEOF
+          python3 /tmp/patch19.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-1.9
+          path: build/libs/
