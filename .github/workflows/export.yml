@@ -1,0 +1,28 @@
+name: Export sources
+on: [push, workflow_dispatch]
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect sources
+        run: |
+          cat > /tmp/export.py <<'PYEOF'
+          import pathlib, textwrap
+          text = pathlib.Path('.github/workflows/v19.yml').read_text('utf-8')
+          start = text.index('run: |\n') + len('run: |\n')
+          end = text.rindex('- uses: actions/setup-java')
+          body = text[start:end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare19.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/export.py
+          bash -e /tmp/prepare19.sh
+          for f in build.gradle settings.gradle gradle.properties \
+                   src/main/resources/*.json $(find src/main/java -name '*.java' | sort); do
+            printf '\n===== %s =====\n' "$f"
+            cat "$f"
+          done > /tmp/all-code.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: all-code
+          path: /tmp/all-code.txt
