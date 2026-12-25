@@ -1,0 +1,1076 @@
+name: MixPacks 2.0
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare sources
+        run: |
+          cat > /tmp/extract20.py <<'PYEOF'
+          import pathlib, sys, textwrap
+          path = pathlib.Path('.github/workflows/v19.yml')
+          text = path.read_text('utf-8') if path.exists() else ''
+          start = text.find('run: |\n')
+          end = text.rfind('- uses: actions/setup-java')
+          if start < 0 or end < 0 or 'MixPacks-1.9' not in text:
+              print('::error::Файл v19.yml не найден или вставлен не полностью')
+              sys.exit(1)
+          body = text[start + len('run: |\n'):end].rsplit('\n', 1)[0] + '\n'
+          pathlib.Path('/tmp/prepare19.sh').write_text(textwrap.dedent(body), 'utf-8')
+          PYEOF
+          python3 /tmp/extract20.py
+          bash -e /tmp/prepare19.sh
+          sed -i "s/version = '1.9.0'/version = '2.0.0'/" build.gradle
+          sed -i 's/"version": "1.9.0"/"version": "2.0.0"/' src/main/resources/fabric.mod.json
+          J=src/main/java/mixpacks
+          sed -i 's|MixPacks/1.9.0|MixPacks/2.0.0|' "$J/Installer.java"
+
+          cat > "$J/Scene.java" <<'EOF'
+          package mixpacks;
+
+          import java.awt.image.BufferedImage;
+          import java.util.Arrays;
+
+          /** Маленький 3D-холст с буфером глубины. */
+          final class Scene {
+              final BufferedImage out;
+              private final int w, h;
+              private final float[] depth;
+
+              Scene(int w, int h) {
+                  this.w = w;
+                  this.h = h;
+                  out = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+                  depth = new float[w * h];
+                  Arrays.fill(depth, Float.MAX_VALUE);
+              }
+
+              /** o: левый верхний угол, u и v: стороны. x вправо, y вниз, z от зрителя. */
+              void quad(BufferedImage img, float[] uv, int turn, float[] o, float[] u, float[] v,
+                        float shade, boolean cull) {
+                  float det = u[0] * v[1] - u[1] * v[0];
+                  if (Math.abs(det) < 0.01f || cull && det < 0) return;
+                  int minX = Math.max(0, (int) Math.floor(o[0] + Math.min(0, u[0]) + Math.min(0, v[0])));
+                  int maxX = Math.min(w - 1, (int) Math.ceil(o[0] + Math.max(0, u[0]) + Math.max(0, v[0])));
+                  int minY = Math.max(0, (int) Math.floor(o[1] + Math.min(0, u[1]) + Math.min(0, v[1])));
+                  int maxY = Math.min(h - 1, (int) Math.ceil(o[1] + Math.max(0, u[1]) + Math.max(0, v[1])));
+                  int iw = img.getWidth(), ih = img.getHeight();
+                  for (int py = minY; py <= maxY; py++) {
+                      for (int px = minX; px <= maxX; px++) {
+                          float dx = px + 0.5f - o[0], dy = py + 0.5f - o[1];
+                          float a = (dx * v[1] - dy * v[0]) / det;
+                          float b = (u[0] * dy - u[1] * dx) / det;
+                          if (a < 0 || a >= 1 || b < 0 || b >= 1) continue;
+                          float z = o[2] + a * u[2] + b * v[2];
+                          int i = py * w + px;
+                          if (z > depth[i]) continue;
+                          float s = a, t = b;
+                          if (turn == 90) {
+                              s = b;
+                              t = 1 - a;
+                          } else if (turn == 180) {
+                              s = 1 - a;
+                              t = 1 - b;
+                          } else if (turn == 270) {
+                              s = 1 - b;
+                              t = a;
+                          }
+                          int tx = (int) ((uv[0] + s * (uv[2] - uv[0])) * iw);
+                          int ty = (int) ((uv[1] + t * (uv[3] - uv[1])) * ih);
+                          int p = img.getRGB(Math.max(0, Math.min(iw - 1, tx)), Math.max(0, Math.min(ih - 1, ty)));
+                          if (p >>> 24 < 26) continue;
+                          depth[i] = z;
+                          int red = Math.round((p >> 16 & 255) * shade);
+                          int green = Math.round((p >> 8 & 255) * shade);
+                          int blue = Math.round((p & 255) * shade);
+                          out.setRGB(px, py, 0xFF000000 | red << 16 | green << 8 | blue);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > "$J/Model3D.java" <<'EOF'
+          package mixpacks;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import java.awt.image.BufferedImage;
+          import java.nio.charset.StandardCharsets;
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+
+          /** Модель предмета из ресурспака: объёмная или плоская. */
+          final class Model3D {
+              record Quad(BufferedImage img, float[] uv, int turn, float[] o, float[] u, float[] v,
+                          float shade, boolean cull) {}
+
+              private final List<Quad> quads = new ArrayList<>();
+              private final JsonObject display = new JsonObject();
+              private final Map<String, String> textures = new HashMap<>();
+              private final Map<String, BufferedImage> images = new HashMap<>();
+              private boolean solid;
+
+              private Model3D() {}
+
+              static Model3D load(PackLibrary.Pack pack, String item) {
+                  Model3D model = new Model3D();
+                  try {
+                      model.read(pack, item);
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Модель {} из {}: {}", item, pack.name(), e.toString());
+                      return null;
+                  }
+                  return model.quads.isEmpty() ? null : model;
+              }
+
+              boolean solid() {
+                  return solid;
+              }
+
+              // ---------- Чтение ----------
+
+              private static JsonObject json(PackLibrary.Pack pack, String key) {
+                  byte[] data = Previews.bytes(pack, key);
+                  return data == null ? null
+                          : JsonParser.parseString(new String(data, StandardCharsets.UTF_8)).getAsJsonObject();
+              }
+
+              private static String key(String id, String folder, String suffix) {
+                  int colon = id.indexOf(':');
+                  return (colon > 0 ? id.substring(0, colon) : "minecraft") + folder + id.substring(colon + 1) + suffix;
+              }
+
+              private static boolean isText(JsonElement el) {
+                  return el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString();
+              }
+
+              /** Находит обычную модель в описании предмета 1.21.4. */
+              private static String find(JsonElement el) {
+                  if (el == null) return null;
+                  if (el.isJsonArray()) {
+                      for (JsonElement child : el.getAsJsonArray()) {
+                          String found = find(child);
+                          if (found != null) return found;
+                      }
+                      return null;
+                  }
+                  if (!el.isJsonObject()) return null;
+                  JsonObject o = el.getAsJsonObject();
+                  if (isText(o.get("model"))) return o.get("model").getAsString();
+                  for (String name : List.of("fallback", "on_false", "model")) {
+                      String found = find(o.get(name));
+                      if (found != null) return found;
+                  }
+                  for (Map.Entry<String, JsonElement> e : o.entrySet()) {
+                      String found = find(e.getValue());
+                      if (found != null) return found;
+                  }
+                  return null;
+              }
+
+              private void read(PackLibrary.Pack pack, String item) {
+                  String ref = null;
+                  String definition = "minecraft/items/" + item + ".json";
+                  if (pack.files().containsKey(definition)) ref = find(json(pack, definition));
+                  if (ref == null) ref = "minecraft:item/" + item;
+                  JsonArray elements = null;
+                  for (int i = 0; i < 12 && ref != null; i++) {
+                      JsonObject json = json(pack, key(ref, "/models/", ".json"));
+                      if (json == null) break;
+                      if (json.has("textures")) {
+                          for (Map.Entry<String, JsonElement> e : json.getAsJsonObject("textures").entrySet()) {
+                              if (isText(e.getValue())) textures.putIfAbsent(e.getKey(), e.getValue().getAsString());
+                          }
+                      }
+                      if (json.has("display")) {
+                          for (Map.Entry<String, JsonElement> e : json.getAsJsonObject("display").entrySet()) {
+                              if (!display.has(e.getKey())) display.add(e.getKey(), e.getValue());
+                          }
+                      }
+                      if (elements == null && json.has("elements")) elements = json.getAsJsonArray("elements");
+                      ref = isText(json.get("parent")) ? json.get("parent").getAsString() : null;
+                  }
+                  if (elements != null && !elements.isEmpty()) {
+                      solid = true;
+                      for (JsonElement el : elements) element(pack, el.getAsJsonObject());
+                      return;
+                  }
+                  for (int layer = 0; layer < 4; layer++) {
+                      BufferedImage img = image(pack, "#layer" + layer);
+                      if (img == null) continue;
+                      for (int i = 0; i <= 4; i++) {
+                          quads.add(new Quad(img, new float[]{0, 0, 1, 1}, 0,
+                                  new float[]{0, 16, 7.5f + i * 0.25f}, new float[]{16, 0, 0}, new float[]{0, -16, 0},
+                                  i == 0 || i == 4 ? 1f : 0.7f, false));
+                      }
+                  }
+              }
+
+              private BufferedImage image(PackLibrary.Pack pack, String name) {
+                  String value = name;
+                  for (int i = 0; i < 10 && value != null && value.startsWith("#"); i++) {
+                      value = textures.get(value.substring(1));
+                  }
+                  if (value == null || value.startsWith("#")) return null;
+                  if (!images.containsKey(value)) {
+                      images.put(value, Previews.frame(Previews.read(pack, key(value, "/textures/", ".png"))));
+                  }
+                  return images.get(value);
+              }
+
+              private static float[] floats(JsonObject o, String name, float value) {
+                  float[] result = {value, value, value};
+                  if (o != null && o.has(name) && o.get(name).isJsonArray()) {
+                      JsonArray array = o.getAsJsonArray(name);
+                      for (int i = 0; i < Math.min(3, array.size()); i++) result[i] = array.get(i).getAsFloat();
+                  }
+                  return result;
+              }
+
+              private void element(PackLibrary.Pack pack, JsonObject el) {
+                  if (!el.has("faces")) return;
+                  float[] a = floats(el, "from", 0), b = floats(el, "to", 16);
+                  JsonObject rotation = el.has("rotation") && el.get("rotation").isJsonObject()
+                          ? el.getAsJsonObject("rotation") : null;
+                  float dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+                  for (Map.Entry<String, JsonElement> e : el.getAsJsonObject("faces").entrySet()) {
+                      JsonObject face = e.getValue().getAsJsonObject();
+                      if (!isText(face.get("texture"))) continue;
+                      String name = face.get("texture").getAsString();
+                      BufferedImage img = image(pack, name.startsWith("#") ? name : "#" + name);
+                      if (img == null) continue;
+                      float[] o, u, v, uv;
+                      float shade;
+                      switch (e.getKey()) {
+                          case "north" -> {
+                              o = new float[]{b[0], b[1], a[2]};
+                              u = new float[]{-dx, 0, 0};
+                              v = new float[]{0, -dy, 0};
+                              uv = new float[]{16 - b[0], 16 - b[1], 16 - a[0], 16 - a[1]};
+                              shade = 0.86f;
+                          }
+                          case "south" -> {
+                              o = new float[]{a[0], b[1], b[2]};
+                              u = new float[]{dx, 0, 0};
+                              v = new float[]{0, -dy, 0};
+                              uv = new float[]{a[0], 16 - b[1], b[0], 16 - a[1]};
+                              shade = 0.92f;
+                          }
+                          case "west" -> {
+                              o = new float[]{a[0], b[1], a[2]};
+                              u = new float[]{0, 0, dz};
+                              v = new float[]{0, -dy, 0};
+                              uv = new float[]{a[2], 16 - b[1], b[2], 16 - a[1]};
+                              shade = 0.74f;
+                          }
+                          case "east" -> {
+                              o = new float[]{b[0], b[1], b[2]};
+                              u = new float[]{0, 0, -dz};
+                              v = new float[]{0, -dy, 0};
+                              uv = new float[]{16 - b[2], 16 - b[1], 16 - a[2], 16 - a[1]};
+                              shade = 0.74f;
+                          }
+                          case "up" -> {
+                              o = new float[]{a[0], b[1], a[2]};
+                              u = new float[]{dx, 0, 0};
+                              v = new float[]{0, 0, dz};
+                              uv = new float[]{a[0], a[2], b[0], b[2]};
+                              shade = 1f;
+                          }
+                          case "down" -> {
+                              o = new float[]{a[0], a[1], b[2]};
+                              u = new float[]{dx, 0, 0};
+                              v = new float[]{0, 0, -dz};
+                              uv = new float[]{a[0], 16 - b[2], b[0], 16 - a[2]};
+                              shade = 0.6f;
+                          }
+                          default -> {
+                              continue;
+                          }
+                      }
+                      if (face.has("uv") && face.getAsJsonArray("uv").size() == 4) {
+                          for (int i = 0; i < 4; i++) uv[i] = face.getAsJsonArray("uv").get(i).getAsFloat();
+                      }
+                      for (int i = 0; i < 4; i++) uv[i] /= 16f;
+                      int turn = face.has("rotation") ? Math.floorMod(face.get("rotation").getAsInt(), 360) : 0;
+                      quads.add(new Quad(img, uv, turn, rotate(rotation, o, true),
+                              rotate(rotation, u, false), rotate(rotation, v, false), shade, true));
+                  }
+              }
+
+              private static float[] rotate(JsonObject rotation, float[] p, boolean point) {
+                  if (rotation == null || !rotation.has("angle") || !isText(rotation.get("axis"))) return p;
+                  float[] origin = floats(rotation, "origin", 0);
+                  float angle = rotation.get("angle").getAsFloat();
+                  int axis = Math.max(0, "xyz".indexOf(rotation.get("axis").getAsString()));
+                  float[] q = p.clone();
+                  if (point) for (int i = 0; i < 3; i++) q[i] -= origin[i];
+                  q = spin(q, axis, angle);
+                  if (rotation.has("rescale") && rotation.get("rescale").getAsBoolean()) {
+                      float k = 1f / (float) Math.max(0.1, Math.cos(Math.toRadians(Math.abs(angle))));
+                      for (int i = 0; i < 3; i++) if (i != axis) q[i] *= k;
+                  }
+                  if (point) for (int i = 0; i < 3; i++) q[i] += origin[i];
+                  return q;
+              }
+
+              private static float[] spin(float[] p, int axis, float degrees) {
+                  float s = (float) Math.sin(Math.toRadians(degrees)), c = (float) Math.cos(Math.toRadians(degrees));
+                  float x = p[0], y = p[1], z = p[2];
+                  return switch (axis) {
+                      case 0 -> new float[]{x, y * c - z * s, y * s + z * c};
+                      case 1 -> new float[]{x * c + z * s, y, z * c - x * s};
+                      default -> new float[]{x * c - y * s, x * s + y * c, z};
+                  };
+              }
+
+              // ---------- Рисование ----------
+
+              private float[] place(JsonObject slot, boolean left, float[] p, boolean point) {
+                  float[] r = floats(slot, "rotation", 0), t = floats(slot, "translation", 0);
+                  float[] s = floats(slot, "scale", 1);
+                  int side = left ? -1 : 1;
+                  float[] q = new float[3];
+                  for (int i = 0; i < 3; i++) q[i] = (p[i] - (point ? 8 : 0)) * s[i];
+                  q = spin(spin(spin(q, 2, r[2] * side), 1, r[1] * side), 0, r[0]);
+                  if (point) {
+                      q[0] += t[0] * side;
+                      q[1] += t[1];
+                      q[2] += t[2];
+                  }
+                  return q;
+              }
+
+              private JsonObject slot(String name) {
+                  return display.has(name) && display.get(name).isJsonObject() ? display.getAsJsonObject(name) : null;
+              }
+
+              /** Картинка для карточки, как предмет выглядит в инвентаре. */
+              BufferedImage icon(int size) {
+                  JsonObject gui = slot("gui");
+                  List<float[][]> placed = new ArrayList<>();
+                  float minX = Float.MAX_VALUE, minY = Float.MAX_VALUE;
+                  float maxX = -Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+                  for (Quad q : quads) {
+                      float[][] f = {place(gui, false, q.o(), true),
+                              place(gui, false, q.u(), false), place(gui, false, q.v(), false)};
+                      for (float[] p : f) {
+                          p[1] = -p[1];
+                          p[2] = -p[2];
+                      }
+                      placed.add(f);
+                      for (int i = 0; i < 4; i++) {
+                          float px = f[0][0] + (i & 1) * f[1][0] + (i >> 1) * f[2][0];
+                          float py = f[0][1] + (i & 1) * f[1][1] + (i >> 1) * f[2][1];
+                          minX = Math.min(minX, px);
+                          maxX = Math.max(maxX, px);
+                          minY = Math.min(minY, py);
+                          maxY = Math.max(maxY, py);
+                      }
+                  }
+                  float k = (size - 4) / Math.max(0.01f, Math.max(maxX - minX, maxY - minY));
+                  Scene scene = new Scene(size, size);
+                  for (int n = 0; n < placed.size(); n++) {
+                      float[][] f = placed.get(n);
+                      f[0][0] = (f[0][0] - (minX + maxX) / 2) * k + size / 2f;
+                      f[0][1] = (f[0][1] - (minY + maxY) / 2) * k + size / 2f;
+                      for (int i = 1; i < 3; i++) {
+                          f[i][0] *= k;
+                          f[i][1] *= k;
+                      }
+                      Quad q = quads.get(n);
+                      scene.quad(q.img(), q.uv(), q.turn(), f[0], f[1], f[2], q.shade(), q.cull());
+                  }
+                  return scene.out;
+              }
+
+              /** Те же грани, но в руке персонажа. */
+              List<Quad> inHand(boolean left) {
+                  JsonObject slot = left && slot("thirdperson_lefthand") != null
+                          ? slot("thirdperson_lefthand") : slot("thirdperson_righthand");
+                  int side = left ? -1 : 1;
+                  List<Quad> result = new ArrayList<>();
+                  for (Quad q : quads) {
+                      float[] o = place(slot, left, q.o(), true);
+                      float[] u = place(slot, left, q.u(), false), v = place(slot, left, q.v(), false);
+                      result.add(new Quad(q.img(), q.uv(), q.turn(),
+                              new float[]{-(o[0] + side) - 5 * side, -(o[2] - 10) + 10, -(o[1] + 2)},
+                              new float[]{-u[0], -u[2], -u[1]}, new float[]{-v[0], -v[2], -v[1]},
+                              q.shade(), q.cull()));
+                  }
+                  return result;
+              }
+          }
+          EOF
+
+          cat > "$J/Armor3D.java" <<'EOF'
+          package mixpacks;
+
+          import java.awt.image.BufferedImage;
+
+          /** Рисует объёмного персонажа в броне и с предметами в руках. */
+          public final class Armor3D {
+              private static final float TILT = 0.25f;
+              private static final float TILT_SIN = (float) Math.sin(TILT), TILT_COS = (float) Math.cos(TILT);
+
+              private final Scene scene;
+              private final float sin, cos, scale, centerX, centerY;
+
+              private Armor3D(int quality, float angle) {
+                  int w = 75 * quality, h = 88 * quality;
+                  scene = new Scene(w, h);
+                  scale = 2.3f * quality;
+                  centerX = w / 2f;
+                  centerY = h / 2f;
+                  sin = (float) Math.sin(angle);
+                  cos = (float) Math.cos(angle);
+              }
+
+              static BufferedImage render(int quality, BufferedImage skin, BufferedImage top, BufferedImage legs,
+                                          Model3D right, Model3D left, float angle) {
+                  Armor3D r = new Armor3D(quality, angle);
+                  if (skin != null) {
+                      r.box(skin, 0, 0, -4, 0, -4, 8, 8, 8, 0f, false);
+                      r.box(skin, 16, 16, -4, 8, -2, 8, 12, 4, 0f, false);
+                      r.box(skin, 40, 16, -8, 8, -2, 4, 12, 4, 0f, false);
+                      r.box(skin, 32, 48, 4, 8, -2, 4, 12, 4, 0f, false);
+                      r.box(skin, 0, 16, -4, 20, -2, 4, 12, 4, 0f, false);
+                      r.box(skin, 16, 48, 0, 20, -2, 4, 12, 4, 0f, false);
+                  }
+                  if (legs != null) {
+                      r.box(legs, 16, 16, -4, 8, -2, 8, 12, 4, 0.5f, false);
+                      r.box(legs, 0, 16, -4, 20, -2, 4, 12, 4, 0.5f, false);
+                      r.box(legs, 0, 16, 0, 20, -2, 4, 12, 4, 0.5f, true);
+                  }
+                  if (top != null) {
+                      r.box(top, 0, 16, -4, 20, -2, 4, 12, 4, 0.9f, false);
+                      r.box(top, 0, 16, 0, 20, -2, 4, 12, 4, 0.9f, true);
+                      r.box(top, 16, 16, -4, 8, -2, 8, 12, 4, 1f, false);
+                      r.box(top, 40, 16, -8, 8, -2, 4, 12, 4, 1f, false);
+                      r.box(top, 40, 16, 4, 8, -2, 4, 12, 4, 1f, true);
+                      r.box(top, 0, 0, -4, 0, -4, 8, 8, 8, 1f, false);
+                      r.box(top, 32, 0, -4, 0, -4, 8, 8, 8, 1.5f, false);
+                  }
+                  if (right != null) r.item(right, false);
+                  if (left != null) r.item(left, true);
+                  return r.scene.out;
+              }
+
+              private void item(Model3D model, boolean left) {
+                  for (Model3D.Quad q : model.inHand(left)) {
+                      scene.quad(q.img(), q.uv(), q.turn(), point(q.o()), vector(q.u()), vector(q.v()),
+                              q.shade(), q.cull());
+                  }
+              }
+
+              private void box(BufferedImage img, int u, int v, float x, float y, float z,
+                               int w, int h, int d, float e, boolean mirror) {
+                  float x0 = x - e, y0 = y - e, z0 = z - e;
+                  float x1 = x + w + e, y1 = y + h + e, z1 = z + d + e;
+                  float bw = x1 - x0, bh = y1 - y0, bd = z1 - z0;
+                  float m = mirror ? x0 + x1 : Float.NaN;
+                  face(img, u + d, v + d, w, h, x0, y0, z0, bw, 0, 0, 0, bh, 0, 0.88f, m);
+                  face(img, u + 2 * d + w, v + d, w, h, x1, y0, z1, -bw, 0, 0, 0, bh, 0, 0.88f, m);
+                  face(img, u, v + d, d, h, x0, y0, z1, 0, 0, -bd, 0, bh, 0, 0.7f, m);
+                  face(img, u + d + w, v + d, d, h, x1, y0, z0, 0, 0, bd, 0, bh, 0, 0.7f, m);
+                  face(img, u + d, v, w, d, x0, y0, z1, bw, 0, 0, 0, 0, -bd, 1f, m);
+                  face(img, u + d + w, v, w, d, x0, y1, z1, bw, 0, 0, 0, 0, -bd, 0.55f, m);
+              }
+
+              private float[] vector(float... p) {
+                  float back = p[2] * cos - p[0] * sin;
+                  return new float[]{(p[0] * cos + p[2] * sin) * scale,
+                          (p[1] * TILT_COS - back * TILT_SIN) * scale, p[1] * TILT_SIN + back * TILT_COS};
+              }
+
+              private float[] point(float... p) {
+                  float[] result = vector(p[0], p[1] - 16, p[2]);
+                  result[0] += centerX;
+                  result[1] += centerY;
+                  return result;
+              }
+
+              private void face(BufferedImage img, int tu, int tv, int tw, int th,
+                                float px, float py, float pz, float ux, float uy, float uz,
+                                float vx, float vy, float vz, float shade, float mirror) {
+                  if (!Float.isNaN(mirror)) {
+                      px = mirror - px;
+                      ux = -ux;
+                      vx = -vx;
+                  }
+                  float height = 64f * img.getHeight() / img.getWidth();
+                  if (tv >= height) return;
+                  scene.quad(img, new float[]{tu / 64f, tv / height, (tu + tw) / 64f, (tv + th) / height}, 0,
+                          point(px, py, pz), vector(ux, uy, uz), vector(vx, vy, vz), shade, false);
+              }
+          }
+          EOF
+
+          cat > "$J/Palette.java" <<'EOF'
+          package mixpacks;
+
+          import java.awt.Color;
+          import java.awt.image.BufferedImage;
+          import java.util.ArrayList;
+          import java.util.Comparator;
+          import java.util.HashMap;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Random;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          /** Подбирает паки, похожие по цвету. */
+          final class Palette {
+              private static final Map<String, float[]> CACHE = new ConcurrentHashMap<>();
+              private static final float[] NOTHING = new float[0];
+              private static final Random RANDOM = new Random();
+
+              private record Match(String name, float distance) {}
+
+              private Palette() {}
+
+              private static boolean skip(Category cat) {
+                  return Library.talisman(cat) != null || cat.id().startsWith("x_size")
+                          || cat.id().equals("fonts") || cat.id().equals("hud");
+              }
+
+              private static float[] color(Category cat, String name) {
+                  PackLibrary.Pack pack = Library.get(name);
+                  if (pack == null) return NOTHING;
+                  return CACHE.computeIfAbsent(cat.id() + "|" + name + "|" + pack.modified(), key -> {
+                      try {
+                          BufferedImage image = cat.id().startsWith("armor_")
+                                  ? Previews.read(pack, "minecraft/textures/entity/equipment/humanoid/"
+                                          + cat.id().substring(6) + ".png")
+                                  : Previews.make(cat, pack);
+                          return image == null ? NOTHING : average(image);
+                      } catch (Exception e) {
+                          return NOTHING;
+                      }
+                  });
+              }
+
+              private static float[] average(BufferedImage image) {
+                  float[] hsb = new float[3];
+                  double x = 0, y = 0, light = 0;
+                  int count = 0;
+                  int stepX = Math.max(1, image.getWidth() / 64), stepY = Math.max(1, image.getHeight() / 64);
+                  for (int py = 0; py < image.getHeight(); py += stepY) {
+                      for (int px = 0; px < image.getWidth(); px += stepX) {
+                          int p = image.getRGB(px, py);
+                          if (p >>> 24 < 100) continue;
+                          Color.RGBtoHSB(p >> 16 & 255, p >> 8 & 255, p & 255, hsb);
+                          double angle = hsb[0] * Math.PI * 2, power = hsb[1] * hsb[2];
+                          x += Math.cos(angle) * power;
+                          y += Math.sin(angle) * power;
+                          light += hsb[2];
+                          count++;
+                      }
+                  }
+                  if (count == 0) return NOTHING;
+                  return new float[]{(float) (x / count), (float) (y / count), (float) (light / count)};
+              }
+
+              private static float distance(float[] a, float[] b) {
+                  float dx = a[0] - b[0], dy = a[1] - b[1], dl = a[2] - b[2];
+                  return dx * dx + dy * dy + 0.4f * dl * dl;
+              }
+
+              /** Цвет берётся у выбранного пака, а без него случайный. */
+              static Map<String, String> match(Category from, String chosen, Map<String, List<String>> available,
+                                               Map<String, String> before) {
+                  float[] target = chosen == null || skip(from) ? NOTHING : color(from, chosen);
+                  boolean keep = target.length > 0;
+                  if (!keep) {
+                      double angle = RANDOM.nextDouble() * Math.PI * 2;
+                      target = new float[]{(float) Math.cos(angle) * 0.45f, (float) Math.sin(angle) * 0.45f, 0.6f};
+                  }
+                  Map<String, String> result = new HashMap<>(before);
+                  for (Category cat : Library.CATEGORIES) {
+                      if (skip(cat) || keep && cat == from) continue;
+                      List<Match> matches = new ArrayList<>();
+                      for (String name : available.getOrDefault(cat.id(), List.of())) {
+                          float[] color = color(cat, name);
+                          if (color.length > 0) matches.add(new Match(name, distance(color, target)));
+                      }
+                      if (matches.isEmpty()) continue;
+                      matches.sort(Comparator.comparingDouble(Match::distance));
+                      result.put(cat.id(), matches.get(RANDOM.nextInt(Math.min(3, matches.size()))).name());
+                  }
+                  return result;
+              }
+          }
+          EOF
+
+          cat > "$J/MixCode.java" <<'EOF'
+          package mixpacks;
+
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import java.io.ByteArrayInputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Base64;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.zip.DeflaterOutputStream;
+          import java.util.zip.InflaterInputStream;
+
+          /** Микс в виде короткого текста для друзей. */
+          final class MixCode {
+              private static final String PREFIX = "MIX1-";
+
+              private MixCode() {}
+
+              static String encode(Map<String, String> picks) throws Exception {
+                  JsonObject json = new JsonObject();
+                  picks.forEach(json::addProperty);
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  try (DeflaterOutputStream zip = new DeflaterOutputStream(out)) {
+                      zip.write(json.toString().getBytes(StandardCharsets.UTF_8));
+                  }
+                  return PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(out.toByteArray());
+              }
+
+              /** null, если это не код микса. */
+              static Map<String, String> decode(String text) {
+                  String code = text == null ? "" : text.replaceAll("\\s", "");
+                  if (!code.startsWith(PREFIX) || code.length() > 20_000) return null;
+                  try (InflaterInputStream in = new InflaterInputStream(new ByteArrayInputStream(
+                          Base64.getUrlDecoder().decode(code.substring(PREFIX.length()))))) {
+                      String json = new String(in.readNBytes(65_536), StandardCharsets.UTF_8);
+                      JsonObject object = JsonParser.parseString(json).getAsJsonObject();
+                      Map<String, String> result = new HashMap<>();
+                      for (Category cat : Library.CATEGORIES) {
+                          JsonElement value = object.get(cat.id());
+                          if (value != null && value.isJsonPrimitive()) result.put(cat.id(), value.getAsString());
+                      }
+                      return result;
+                  } catch (Exception e) {
+                      return null;
+                  }
+              }
+          }
+          EOF
+
+          cat > /tmp/patch20.py <<'PYEOF'
+          import pathlib, re, sys
+          ROOT = pathlib.Path('src/main/java/mixpacks')
+
+          def fail(name, what):
+              print('::error::Не найдено место в ' + name + ': ' + what[:90])
+              sys.exit(1)
+
+          def sub(name, old, new, times=1):
+              path = ROOT / name
+              text = path.read_text('utf-8')
+              pattern = r'\s+'.join(re.escape(t) for t in old.split())
+              text, n = re.subn(pattern, lambda m: new, text)
+              if n != times:
+                  fail(name, '(' + str(n) + ') ' + old)
+              path.write_text(text, 'utf-8')
+
+          def cut(name, start, end, new):
+              path = ROOT / name
+              text = path.read_text('utf-8')
+              a = text.find(start)
+              b = text.find(end, a + 1)
+              if a < 0 or b < 0:
+                  fail(name, start)
+              path.write_text(text[:a] + new + text[b:], 'utf-8')
+
+          # ---------- Предпросмотр ----------
+          P = 'Previews.java'
+          sub(P, 'private static byte[] bytes(PackLibrary.Pack pack, String key) {',
+              'static byte[] bytes(PackLibrary.Pack pack, String key) {')
+          sub(P, 'private static BufferedImage frame(BufferedImage img) {',
+              'static BufferedImage frame(BufferedImage img) {')
+          sub('Library.java', 'private static Path image(Talisman t, PackLibrary.Pack pack) {',
+              'static Path image(Talisman t, PackLibrary.Pack pack) {')
+          sub(P, 'for (String icon : cat.icons()) {', '''if (!vanilla) {
+                      result = solid(cat, pack);
+                      if (result != null) return result;
+                  }
+                  for (String icon : cat.icons()) {''')
+          cut(P, 'static BufferedImage armor(PackLibrary.Pack pack, String material, boolean vanilla, float angle) {',
+              '// ---------- Шрифты ----------',
+              '''static BufferedImage armor(PackLibrary.Pack pack, String material, boolean vanilla, float angle) {
+                  String topKey = armorPath("humanoid", material), legKey = armorPath("humanoid_leggings", material);
+                  if (!vanilla && !pack.files().containsKey(topKey) && !pack.files().containsKey(legKey)) return null;
+                  BufferedImage top = read(pack, topKey), legs = read(pack, legKey);
+                  if (top == null && legs == null) return null;
+                  return Armor3D.render(2, steve(), top, legs, null, null, angle);
+              }
+
+              private static String armorPath(String part, String material) {
+                  return "minecraft/textures/entity/equipment/" + part + "/" + material + ".png";
+              }
+
+              private static synchronized BufferedImage steve() {
+                  if (steve == null) steve = read(Library.VANILLA, "minecraft/textures/entity/player/wide/steve.png");
+                  return steve;
+              }
+
+              // ---------- Объёмные модели и манекен ----------
+
+              record Look(String material, String armor, String hand, String item, String totem) {}
+              private record Outfit(Look look, BufferedImage top, BufferedImage legs, Model3D right, Model3D left) {}
+
+              private static final List<String> SWORDS = List.of("netherite_sword", "diamond_sword", "iron_sword",
+                      "golden_sword", "stone_sword", "wooden_sword");
+              private static final Map<String, List<String>> ITEMS = Map.of(
+                      "swords", SWORDS,
+                      "mace", List.of("mace"),
+                      "totem", List.of("totem_of_undying"),
+                      "charka", List.of("enchanted_golden_apple"),
+                      "gapple", List.of("golden_apple"),
+                      "carrot", List.of("golden_carrot"),
+                      "chorus", List.of("chorus_fruit"),
+                      "pearl", List.of("ender_pearl"),
+                      "exp", List.of("experience_bottle"));
+              private static Outfit outfit;
+
+              private static String held(PackLibrary.Pack pack, List<String> names) {
+                  for (String name : names) {
+                      if (pack.files().containsKey("minecraft/items/" + name + ".json")
+                              || pack.files().containsKey("minecraft/models/item/" + name + ".json")
+                              || pack.files().containsKey("minecraft/textures/item/" + name + ".png")) return name;
+                  }
+                  return null;
+              }
+
+              private static BufferedImage solid(Category cat, PackLibrary.Pack pack) {
+                  List<String> names = ITEMS.getOrDefault(cat.id(), List.of());
+                  Library.Talisman t = Library.talisman(cat);
+                  if (t != null) {
+                      Path png = Library.image(t, pack);
+                      if (png == null
+                              || !png.equals(pack.files().get("minecraft/textures/item/totem_of_undying.png"))) return null;
+                      names = List.of("totem_of_undying");
+                  }
+                  String item = held(pack, names);
+                  Model3D model = item == null ? null : Model3D.load(pack, item);
+                  return model != null && model.solid() ? model.icon(128) : null;
+              }
+
+              private static PackLibrary.Pack pack(String name) {
+                  PackLibrary.Pack pack = name == null ? null : Library.get(name);
+                  return pack == null ? Library.VANILLA : pack;
+              }
+
+              private static synchronized Outfit outfit(Look look) {
+                  if (outfit != null && outfit.look().equals(look)) return outfit;
+                  PackLibrary.Pack armor = pack(look.armor()), hand = pack(look.hand());
+                  List<String> names = look.item().equals("mace") ? List.of("mace") : SWORDS;
+                  String item = held(hand, names);
+                  outfit = new Outfit(look, read(armor, armorPath("humanoid", look.material())),
+                          read(armor, armorPath("humanoid_leggings", look.material())),
+                          Model3D.load(hand, item == null ? names.get(0) : item),
+                          Model3D.load(pack(look.totem()), "totem_of_undying"));
+                  return outfit;
+              }
+
+              static BufferedImage mannequin(Look look, float angle) {
+                  Outfit o = outfit(look);
+                  return Armor3D.render(3, steve(), o.top(), o.legs(), o.right(), o.left(), angle);
+              }
+
+              ''')
+
+          # ---------- Каталог ----------
+          C = 'CatalogScreen.java'
+          sub('Installer.java', 'private static boolean install(String slug) throws Exception {',
+              'static boolean install(String slug) throws Exception {')
+          cut(C, 'private void download(Entry entry) {', 'private int top() { return y + 28; }',
+              '''private static final java.util.concurrent.ExecutorService POOL =
+                      java.util.concurrent.Executors.newFixedThreadPool(4, task -> {
+                          Thread thread = new Thread(task, "MixPacks catalog");
+                          thread.setDaemon(true);
+                          return thread;
+                      });
+
+              private void download(Entry entry) {
+                  String slug = entry.slug(), state = states.get(slug);
+                  if ("Качаю...".equals(state) || "Готово".equals(state)) return;
+                  states.put(slug, "Качаю...");
+                  POOL.execute(() -> {
+                      try {
+                          states.put(slug, Installer.install(slug) ? "Готово" : "Нет 1.21.4");
+                      } catch (Throwable e) {
+                          MixPacksClient.LOG.warn("Скачивание {}: {}", slug, e.toString());
+                          states.put(slug, "Ошибка");
+                      }
+                  });
+              }
+
+              ''')
+
+          # ---------- Меню ----------
+          S = 'MixScreen.java'
+          sub(S, '0xFF38C9A7, 0xFFE4C65A};',
+              '0xFF38C9A7, 0xFFE4C65A,\n            0xFF4FD1FF, 0xFFE05CFF, 0xFFB8F04A, 0xFFF2F4F8};')
+          sub(S, 'private long lastFrame, iconBudget, messageUntil;',
+              '''private long lastFrame, iconBudget, messageUntil;
+
+              private static final int FRAMES = 36;
+              private static final java.util.concurrent.ExecutorService PREVIEW =
+                      java.util.concurrent.Executors.newFixedThreadPool(3, task -> {
+                          Thread thread = new Thread(task, "MixPacks preview");
+                          thread.setDaemon(true);
+                          return thread;
+                      });
+              private final java.util.Set<String> pending = new java.util.HashSet<>();
+              private volatile int generation;
+              private String lookKey = "";
+              private float spin = 3;
+              private boolean turning, matching;''')
+          sub(S, 'lastFrame = now;', '''lastFrame = now;
+                  if (!turning) spin += ms / 140f;''')
+          sub(S, 'text(c, shorten(category.title(), Math.max(0, left - gridX - 6)), gridX, y + 12, WHITE);',
+              '''String heading = category.title() + (loading ? ""
+                          : "  " + available.getOrDefault(category.id(), List.of()).size());
+                  text(c, shorten(heading, Math.max(0, left - gridX - 6)), gridX, y + 12, WHITE);''')
+          sub(S, 'size = h - 8 - 142;', 'size = h - 8 - 162;')
+          sub(S, 'third = (SIDE_W - 8) / 3;', 'third = (SIDE_W - 16) / 5;', 2)
+          sub(S, 'for (int n = 1; n <= 3; n++) {', 'for (int n = 1; n <= 5; n++) {', 2)
+          sub(S, 'if (button(c, "№" + n,', 'if (button(c, String.valueOf(n),')
+          sub(S, '''if (category.id().startsWith("armor_")) {
+                  drawArmor(c, shown, middle, up + size / 2 - 2, Math.min(size - 12, 134));''',
+              '''if (mannequin()) {
+                          drawMannequin(c, shown, middle, up + size / 2 - 2, size - 10);
+                          if (in(mx, my, sideX, up, SIDE_W, size)) tooltip = "Потяните мышкой, чтобы покрутить";''')
+          sub(S, 'if (button(c, Installer.label(), sideX, line(5), SIDE_W, accent, mx, my)) {',
+              '''if (button(c, matching ? "Ищу..." : "По цвету", sideX, line(6), half, HOVER, mx, my)) {
+                      tooltip = "Подобрать остальное под цвет выбранного пака";
+                  }
+                  if (button(c, "Код", sideX + half + 4, line(6), half, HOVER, mx, my)) {
+                      tooltip = "ЛКМ скопировать микс для друга, ПКМ вставить";
+                  }
+                  if (button(c, Installer.label(), sideX, line(5), SIDE_W, accent, mx, my)) {''')
+          sub(S, '} else if (in(mx, my, sideX, line(5), SIDE_W, 17)) {',
+              '''} else if (in(mx, my, sideX, line(6), half, 17)) {
+                      colorMix();
+                  } else if (in(mx, my, sideX + half + 4, line(6), half, 17)) {
+                      copyCode();
+                  } else if (in(mx, my, sideX, line(5), SIDE_W, 17)) {''')
+          sub(S, 'if (!right && clickButton(mx, my, half)) return true;',
+              '''if (right && in(mx, my, sideX + half + 4, line(6), half, 17)) {
+                      pasteCode();
+                      return true;
+                  }
+                  if (!right && mannequin() && in(mx, my, sideX, y + 8, SIDE_W, h - 170)) {
+                      turning = true;
+                      return true;
+                  }
+                  if (!right && clickButton(mx, my, half)) return true;''')
+          sub(S, 'private void applyEverywhere(String pack) {',
+              '''private void colorMix() {
+                  if (loading || matching) return;
+                  matching = true;
+                  say("Подбираю по цвету, пару секунд...");
+                  Category from = category;
+                  String chosen = choice.get(from.id());
+                  Map<String, List<String>> packs = available;
+                  Map<String, String> before = picks(choice);
+                  PREVIEW.execute(() -> {
+                      Map<String, String> found = null;
+                      try {
+                          found = Palette.match(from, chosen, packs, before);
+                      } catch (Throwable e) {
+                          MixPacksClient.LOG.warn("Подбор по цвету: {}", e.toString());
+                      }
+                      Map<String, String> result = found;
+                      MinecraftClient.getInstance().execute(() -> {
+                          matching = false;
+                          if (result == null) {
+                              say("Не получилось подобрать");
+                              return;
+                          }
+                          remember();
+                          setPicks(result);
+                          say("Микс по цвету готов");
+                      });
+                  });
+              }
+
+              private void copyCode() {
+                  if (client == null) return;
+                  Map<String, String> picks = picks(choice);
+                  if (picks.isEmpty()) {
+                      say("Сначала выберите паки");
+                      return;
+                  }
+                  try {
+                      client.keyboard.setClipboard(MixCode.encode(picks));
+                      say("Код скопирован, отправьте другу");
+                  } catch (Exception e) {
+                      say("Не удалось создать код");
+                  }
+              }
+
+              private void pasteCode() {
+                  if (client == null || loading) return;
+                  Map<String, String> code = MixCode.decode(client.keyboard.getClipboard());
+                  if (code == null) {
+                      say("В буфере нет кода микса");
+                      return;
+                  }
+                  int total = code.size();
+                  code.entrySet().removeIf(e ->
+                          !available.getOrDefault(e.getKey(), List.of()).contains(e.getValue()));
+                  if (code.isEmpty()) {
+                      say("У вас нет паков из этого микса");
+                      return;
+                  }
+                  remember();
+                  setPicks(code);
+                  int missing = total - code.size();
+                  say(missing == 0 ? "Микс загружен" : "Микс загружен, не хватает паков: " + missing);
+              }
+
+              private void applyEverywhere(String pack) {''')
+          cut(S, 'private void drawIcon(DrawContext c, String pack,', 'private void clearIcons() {',
+              '''private void drawIcon(DrawContext c, String pack, int cx, int cy, int maxW, int maxH) {
+                  String key = category.id() + "|" + pack;
+                  if (!icons.containsKey(key)) {
+                      Category cat = category;
+                      request(key, () -> picture(cat, pack));
+                      return;
+                  }
+                  Icon icon = icons.get(key);
+                  if (icon == null) center(c, pack == null ? "—" : "?", cx, cy - 4, GRAY);
+                  else draw(c, icon, cx, cy, maxW, maxH);
+              }
+
+              private static BufferedImage picture(Category cat, String name) {
+                  PackLibrary.Pack pack = name == null ? Library.VANILLA : Library.get(name);
+                  if (Generated.is(name)) pack = Generated.pack(cat, name);
+                  return pack == null ? null : Previews.make(cat, pack);
+              }
+
+              /** Есть ли в этом разделе манекен. */
+              private boolean mannequin() {
+                  String id = category.id();
+                  return id.startsWith("armor_") || id.equals("swords") || id.equals("mace") || id.equals("totem");
+              }
+
+              private Previews.Look look(String shown) {
+                  String id = category.id();
+                  String material = id.equals("armor_diamond") ? "diamond" : "netherite";
+                  boolean hand = id.equals("swords") || id.equals("mace");
+                  return new Previews.Look(material,
+                          id.startsWith("armor_") ? shown : choice.get("armor_" + material),
+                          hand ? shown : choice.get("swords"),
+                          id.equals("mace") ? "mace" : "sword",
+                          id.equals("totem") ? shown : choice.get("totem"));
+              }
+
+              private void drawMannequin(DrawContext c, String shown, int cx, int cy, int size) {
+                  Previews.Look look = look(shown);
+                  String base = "3d|" + look + "|";
+                  if (!base.equals(lookKey)) {
+                      lookKey = base;
+                      icons.entrySet().removeIf(e -> {
+                          if (!e.getKey().startsWith("3d|") || e.getKey().startsWith(base)) return false;
+                          if (e.getValue() != null && client != null) {
+                              client.getTextureManager().destroyTexture(e.getValue().id());
+                          }
+                          return true;
+                      });
+                  }
+                  int now = Math.floorMod((int) Math.floor(spin), FRAMES);
+                  if (!icons.containsKey(base + now) && pending.size() < 40) {
+                      request(base + now, () -> Previews.mannequin(look, (float) (now * Math.PI * 2 / FRAMES)));
+                  }
+                  Icon icon = null;
+                  for (int i = 0; i <= FRAMES / 2 && icon == null; i++) {
+                      icon = icons.get(base + Math.floorMod(now - i, FRAMES));
+                      if (icon == null) icon = icons.get(base + Math.floorMod(now + i, FRAMES));
+                  }
+                  if (icon != null) draw(c, icon, cx, cy, SIDE_W - 4, size);
+              }
+
+              /** Картинка рисуется в фоне, в игру попадает уже готовой. */
+              private void request(String key, java.util.function.Supplier<BufferedImage> source) {
+                  if (!pending.add(key)) return;
+                  int id = generation;
+                  PREVIEW.execute(() -> {
+                      if (id != generation) return;
+                      byte[] data = null;
+                      int width = 0, height = 0;
+                      try {
+                          BufferedImage image = source.get();
+                          if (image != null) {
+                              ByteArrayOutputStream out = new ByteArrayOutputStream();
+                              ImageIO.write(image, "png", out);
+                              data = out.toByteArray();
+                              width = image.getWidth();
+                              height = image.getHeight();
+                          }
+                      } catch (Throwable e) {
+                          MixPacksClient.LOG.warn("Предпросмотр {}: {}", key, e.toString());
+                      }
+                      byte[] png = data;
+                      int iw = width, ih = height;
+                      MinecraftClient.getInstance().execute(() -> {
+                          if (id != generation) return;
+                          pending.remove(key);
+                          icons.put(key, upload(png, iw, ih));
+                      });
+                  });
+              }
+
+              private static Icon upload(byte[] png, int width, int height) {
+                  if (png == null) return null;
+                  try {
+                      NativeImage texture = NativeImage.read(new ByteArrayInputStream(png));
+                      Identifier id = Identifier.of("mixpacks", "icon/" + nextIcon++);
+                      MinecraftClient.getInstance().getTextureManager()
+                              .registerTexture(id, new NativeImageBackedTexture(texture));
+                      return new Icon(id, width, height);
+                  } catch (Exception e) {
+                      MixPacksClient.LOG.warn("Текстура предпросмотра: {}", e.toString());
+                      return null;
+                  }
+              }
+
+              @Override
+              public boolean mouseDragged(double mx, double my, int button, double dx, double dy) {
+                  if (turning) {
+                      spin -= (float) dx * 0.25f;
+                      return true;
+                  }
+                  return super.mouseDragged(mx, my, button, dx, dy);
+              }
+
+              @Override
+              public boolean mouseReleased(double mx, double my, int button) {
+                  turning = false;
+                  return super.mouseReleased(mx, my, button);
+              }
+
+              ''')
+          sub(S, 'icons.clear();', '''icons.clear();
+                  pending.clear();
+                  generation++;''')
+          PYEOF
+          python3 /tmp/patch20.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+      - run: gradle build --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MixPacks-2.0
+          path: build/libs/
